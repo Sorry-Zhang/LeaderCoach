@@ -92,7 +92,11 @@ def parse_fit(path) -> dict:
         return max(lo, min(hi, int(round(x / div))))
 
     rpe = _scaled(g("workout_rpe"), 1, 10, 10.0)
-    feel = _scaled(g("workout_feel"), 0, 5, 20.0)
+    # workout_feel 在 FIT 里是 0/25/50/75/100 五档（每档 25）。
+    # 旧实现除以 20，得到 0/1.25/2.5/3.75/5，四舍五入后变成 0/1/2/4/5——
+    # **中间档（raw 50 = 「一般」）被 2.5 的银行家舍入归到了 2**，于是 feel=3 永远不出现，
+    # 五档退化成四档且间距不均。实测 299 条标签里 feel=3 确实为 0，已证实。
+    feel = _scaled(g("workout_feel"), 0, 4, 25.0)
 
     st = g("start_time")
     if hasattr(st, "astimezone"):
@@ -174,16 +178,27 @@ def extract_splits(path) -> dict:
         })
 
     # ── 逐点序列（距离 + 海拔 + 心率）。海拔优先用 enhanced_altitude ──
+    # 注意：海拔统计**不能**挂在 `pts` 上——`pts` 只收同时有距离与时刻的记录，
+    # 而攀岩/球类/无 GPS 的活动完全没有 distance 字段，那样海拔会全被判成 missing
+    # （实测有 8 个活动因此丢失，其中包括一场海拔 1104 m 的登山）。
     pts = []
+    alt_raw = []          # 只用「有海拔」这一条件，与距离无关
+    src = None
     for r in sorted(records, key=lambda x: (x.get("timestamp") is None, x.get("timestamp"))):
+        a = r.get("enhanced_altitude")
+        if a is not None:
+            src = src or "enhanced_altitude"
+        else:
+            a = r.get("altitude")
+            if a is not None:
+                src = src or "altitude"
+        if a is not None:
+            alt_raw.append(a)
         d = r.get("distance")
         t = r.get("timestamp")
         if d is None or t is None:
             continue
-        alt = r.get("enhanced_altitude")
-        if alt is None:
-            alt = r.get("altitude")
-        pts.append({"d": d, "t": t, "alt": alt, "hr": r.get("heart_rate")})
+        pts.append({"d": d, "t": t, "alt": a, "hr": r.get("heart_rate")})
 
     km_rows = []
     if len(pts) >= 2:
@@ -225,7 +240,13 @@ def extract_splits(path) -> dict:
                 break
             seg = i                    # 边界点作为下一段的起点
 
-    return {"start_time": st, "laps": lap_rows, "km_splits": km_rows}
+    # 逐场**绝对海拔**（不是爬升量）：供 core.altitude 写入 activities。
+    # 用 alt_raw（不依赖距离），这样室内/无 GPS 但有气压高度的活动也能拿到海拔。
+    from core import altitude as altmod
+    alt_stats = altmod.altitude_stats([(i, a) for i, a in enumerate(alt_raw)], source=src)
+
+    return {"start_time": st, "laps": lap_rows, "km_splits": km_rows,
+            "alt_stats": alt_stats}
 
 
 def _local_str(ts) -> str | None:
@@ -319,7 +340,7 @@ def rebuild_splits(cfg, files, conn=None, infos: dict | None = None) -> int:
     try:
         conn = conn or dbmod.get_conn(cfg)
         n = 0
-        for f in files:
+        for i, f in enumerate(files):
             if infos is not None and str(f) in infos:
                 info = infos[str(f)]
             else:
@@ -383,7 +404,25 @@ def rebuild_splits(cfg, files, conn=None, infos: dict | None = None) -> int:
                                 ensure_ascii=False)
             conn.execute("UPDATE activities SET annotation=?, fit_path=? WHERE id=?",
                          (detail, str(Path(f).resolve()), act["id"]))
+            # 逐场绝对海拔：幂等建列后写入（室内项目标记 indoor、不参与海拔分析）
+            if info.get("alt_stats"):
+                from core import altitude as altmod
+                altmod.ensure_columns(conn)
+                indoor = None
+                try:
+                    row = conn.execute("SELECT indoor, sport_id FROM activities WHERE id=?",
+                                       (act["id"],)).fetchone()
+                    if row and (row[0] or (row[1] or "") in altmod.INDOOR_SPORTS):
+                        indoor = 1
+                except Exception:  # noqa: BLE001
+                    pass
+                altmod.write_activity(conn, act["id"], info["alt_stats"], indoor=indoor)
             n += len(detail_rows)
+            # 分批提交：一次处理几百个 FIT 会占着写锁上百秒，期间 get_sync_status /
+            # get_daily_brief 等“只读”接口一旦要写 engine_daily 就报 database is locked。
+            # 每个活动都是先 DELETE 再 INSERT，本身幂等，分批提交不会留下半截数据。
+            if (i + 1) % 40 == 0:
+                conn.commit()
         conn.commit()
         return n
     finally:

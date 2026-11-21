@@ -701,7 +701,21 @@ def replay_raw(cfg: dict, report: dict, since: str | None = None) -> int:
 
 def run(start: str | None, end: str | None, activities: int, download_fit: bool,
         node: str, mcp_js: str, session_file: str, username: str, region: str,
-        account: str, fit_dir: str, with_fit_splits: bool = True):
+        account: str, fit_dir: str, with_fit_splits: bool = True,
+        progress_cb=None):
+    """全量只读采集。
+
+    progress_cb(stage, info)：可选进度回调。stage 是阶段名，info 是当次计数，
+    供 MCP 的同步任务状态面板显示「跑到哪一步了」。单次同步常要 1–3 分钟，
+    没有阶段信息时调用方无法区分「正常在跑」和「真卡死」。
+    """
+    def _progress(stage: str, **info):
+        if progress_cb is not None:
+            try:
+                progress_cb(stage, info)
+            except Exception:  # noqa: BLE001
+                pass
+
     _require_plugin_config()
     cfg = load_config()
     end = end or date.today().isoformat()
@@ -720,10 +734,12 @@ def run(start: str | None, end: str | None, activities: int, download_fit: bool,
               "battery_series_days": 0, "metric_rows": 0}
 
     async def _main():
+        _progress("connect", note="正在连接 Garmin 插件")
         async with stdio_client(params) as (read, write):
             async with ClientSession(read, write) as cs:
                 await cs.initialize()
                 listed = {t.name for t in (await cs.list_tools()).tools}
+                _progress("connected", tools=len(listed))
 
                 async def grab(name, args, target=None, range_end=None, latest=False):
                     if name not in listed:
@@ -755,7 +771,10 @@ def run(start: str | None, end: str | None, activities: int, download_fit: bool,
                     return data
 
                 acts = []
-                for s, e in _chunks(start, end):
+                chunks = list(_chunks(start, end))
+                for ci, (s, e) in enumerate(chunks, 1):
+                    _progress("activities", chunk=f"{ci}/{len(chunks)}", range=f"{s}~{e}",
+                              activities=len(acts))
                     if activities:
                         got = await grab("get_garmin_activities", {"limit": 100, "detail": "full"},
                                          target=s, range_end=e)
@@ -770,7 +789,10 @@ def run(start: str | None, end: str | None, activities: int, download_fit: bool,
                             args["aggregation"] = "daily"
                         await grab(tool, args, target=s, range_end=e)
 
-                for d in _dates(start, end):
+                daily_dates = list(_dates(start, end))
+                for di, d in enumerate(daily_dates, 1):
+                    if di == 1 or di % 5 == 0 or di == len(daily_dates):
+                        _progress("daily", done=f"{di}/{len(daily_dates)}", date=d)
                     for tool in DAILY_TOOLS:
                         await grab(tool, {"date": d}, target=d)
                 await grab("get_garmin_race_predictions", {}, latest=True)
@@ -778,7 +800,11 @@ def run(start: str | None, end: str | None, activities: int, download_fit: bool,
                 await grab("get_garmin_profile", {}, latest=True)
 
                 if download_fit:
-                    for a in acts:
+                    _progress("fit", total=len(acts), done=0)
+                    for fi, a in enumerate(acts, 1):
+                        if fi == 1 or fi % 5 == 0 or fi == len(acts):
+                            _progress("fit", done=f"{fi}/{len(acts)}",
+                                      files=report["fit_files"])
                         aid = a.get("activityId")
                         if not aid:
                             continue
@@ -790,6 +816,7 @@ def run(start: str | None, end: str | None, activities: int, download_fit: bool,
                 return acts, [p for p in Path(fit_dir).rglob("*.fit")]
 
     acts, fits = asyncio.run(_main())
+    _progress("parse", note="采集完成，开始解析入库")
 
     # SDK 直读睡眠阶段（可选增强）：插件 get_garmin_sleep 不含阶段时间线
     target_days = list(_dates(start, end))
@@ -821,6 +848,7 @@ def run(start: str | None, end: str | None, activities: int, download_fit: bool,
 
     # 运动分段：本地 FIT 的 lap / split / 1km 自动分段
     if with_fit_splits and fits:
+        _progress("splits", note="回填运动分段", files=len(fits))
         try:
             from ingest import fit_parser
             report["splits"] = fit_parser.rebuild_splits(cfg, fits)
@@ -830,6 +858,7 @@ def run(start: str | None, end: str | None, activities: int, download_fit: bool,
     report["raw_written"] = sum(1 for r in report["raw"] if r.get("written"))
     report["raw_bytes"] = sum(r.get("bytes", 0) for r in report["raw"])
     report["tools_ok"] = sorted(set(report["tools_ok"]))
+    _progress("done", splits=report.get("splits"), activities=report.get("activities"))
     return report
 
 

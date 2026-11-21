@@ -25,11 +25,21 @@ def get_conn(cfg: dict) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
-    # 先迁数据源隔离（不依赖 store_ext 建表：老库的同名表要先重建主键）
-    _migrate_source_dimension(conn)
-    # v1.8 扩展表（只建新表，不改 v1.7 DDL）
-    from . import store_ext
-    store_ext.ensure(conn)
+    # 迁移与建表都是幂等的一次性工作，但会写库。同步正在写时它们会撞上
+    # database is locked——此时不应让"打开连接"失败，否则只读接口也一起挂。
+    try:
+        # 先迁数据源隔离（不依赖 store_ext 建表：老库的同名表要先重建主键）
+        _migrate_source_dimension(conn)
+        # v1.8 扩展表（只建新表，不改 v1.7 DDL）
+        from . import store_ext
+        store_ext.ensure(conn)
+    except sqlite3.OperationalError as e:
+        if "locked" not in str(e).lower():
+            raise
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
     return conn
 
 

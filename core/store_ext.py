@@ -70,12 +70,59 @@ DDL = (
 )
 
 
+# 每个数据库文件、每个进程只需建表/迁移一次。之前每次 get_conn 都跑一遍 DDL 并 commit，
+# 同步占着写锁时连"打开连接"都会 database is locked，于是只读接口也跟着挂。
+_ENSURED: set[str] = set()
+
+
+def _db_key(conn) -> str:
+    try:
+        for row in conn.execute("PRAGMA database_list"):
+            if row[1] == "main":
+                return str(row[2])
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 def ensure(conn) -> None:
-    for stmt in DDL:
-        conn.execute(stmt)
-    _migrate_split_columns(conn)
-    _migrate_grade_columns(conn)
-    conn.commit()
+    key = _db_key(conn)
+    if key and key in _ENSURED:
+        return
+    try:
+        for stmt in DDL:
+            conn.execute(stmt)
+        _migrate_split_columns(conn)
+        _migrate_grade_columns(conn)
+        _migrate_sync_job_columns(conn)
+        conn.commit()
+    except Exception as e:  # noqa: BLE001
+        # 拿不到写锁（同步进行中）时不要阻断连接：表在早前已经建好，
+        # 本次按只读用途继续用即可；不写缓存，下次连接会重试迁移。
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        if "locked" not in str(e).lower():
+            raise
+        return
+    if key:
+        _ENSURED.add(key)
+
+
+def _migrate_sync_job_columns(conn) -> None:
+    """sync_jobs 追加 heartbeat_at：靠心跳判断存活，而不是靠「启动多久了」。
+
+    只用启动时间判断会两头不讨好：阈值小会误杀长时间的正常同步，
+    阈值大则进程崩溃后留下半小时的假「正在同步」。心跳每秒都在刷新，
+    超过一个 TTL 没动就一定是僵尸。
+    """
+    try:
+        have = {r[1] for r in conn.execute("PRAGMA table_info(sync_jobs)")}
+    except Exception:  # noqa: BLE001
+        return
+    if have and "heartbeat_at" not in have:
+        conn.execute("ALTER TABLE sync_jobs ADD COLUMN heartbeat_at TEXT")
 
 
 def _migrate_grade_columns(conn) -> None:

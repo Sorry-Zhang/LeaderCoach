@@ -135,3 +135,123 @@ def test_reconcile_stale_sync_jobs():
             conn.close()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_running_sync_job_has_live_elapsed():
+    """running 的任务必须报「已经跑了多久」，否则调用方无法区分正常慢与卡死。
+    （实测因此误判过：3 分钟就正常完成的同步被说成「卡住、插件登录失效」。）"""
+    from datetime import datetime, timedelta
+    from mcp_server.tools import _sync_job_summary
+
+    started = (datetime.now() - timedelta(seconds=45)).isoformat(timespec="seconds")
+    item = _sync_job_summary({"job_id": "t1", "status": "running", "started_at": started})
+    assert item["elapsed_s"] is not None
+    assert 40 <= item["elapsed_s"] <= 120
+
+
+def test_sync_status_does_not_write_during_sync():
+    """get_sync_status 曾经内部调 build_daily_brief → compute_engine_daily（写库），
+    同步进行中会 database is locked。改为只读统计后不应再有写操作。"""
+    import inspect
+    from mcp_server import tools as T
+
+    src = inspect.getsource(T.get_sync_status)
+    # 只看代码行，忽略注释（注释里会提到这个函数名）
+    code_lines = [ln for ln in src.splitlines()
+                  if not ln.lstrip().startswith("#")]
+    assert not any("build_daily_brief(" in ln for ln in code_lines), \
+        "状态接口不应调用会写库的 build_daily_brief"
+    assert any("logging_stats(" in ln for ln in code_lines)
+
+
+def test_logging_stats_matches_daily_brief():
+    """两个接口的 logging 统计必须同源，避免 streak/last_input 口径不一致。"""
+    import shutil
+    import tempfile
+    from pathlib import Path
+    from core import daily as dm
+    from core import db as dbmod
+    from core.config import load_config
+
+    root = Path(__file__).resolve().parent.parent
+    tmp = Path(tempfile.mkdtemp(prefix="coach_log_"))
+    (tmp / "db").mkdir()
+    shutil.copy(root / "db" / "schema.sql", tmp / "db" / "schema.sql")
+    shutil.copy(root / "db" / "seed.sql", tmp / "db" / "seed.sql")
+    base = load_config()
+    cfg = {**base, "_root": str(tmp), "paths": dict(base["paths"], db="db/coach.db")}
+    dbmod.init_db(cfg)
+    conn = dbmod.get_conn(cfg)
+    try:
+        d = "2026-11-20"
+        conn.execute("INSERT INTO subjective(date, soreness, sleep_feel) VALUES(?,?,?)",
+                     (d, 5, 3))
+        conn.commit()
+        light = dm.logging_stats(conn, cfg, d)
+        assert light["last_input"] == d
+        assert light["subjective_streak_days"] == 1
+        assert "escalation_level" in light
+    finally:
+        conn.close()
+
+
+def test_store_ext_ensure_swallows_lock_error():
+    """同步占写锁时，建表/迁移拿不到锁不应阻断"打开连接"，
+    否则只读接口（get_sync_status 等）也会跟着报 database is locked。"""
+    import sqlite3
+    from core import store_ext
+
+    class FakeLocked:
+        def execute(self, sql):
+            raise sqlite3.OperationalError("database is locked")
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    store_ext._ENSURED.clear()
+    store_ext.ensure(FakeLocked())  # 不应抛异常
+
+
+def test_store_ext_ensure_runs_once_per_process():
+    """DDL + 迁移每个进程只该跑一次；每次连接都建表会反复抢写锁。"""
+    from core import store_ext
+
+    calls = []
+
+    class Fake:
+        def execute(self, sql):
+            if sql.startswith("PRAGMA database_list"):
+                return [(0, "main", "C:/tmp/ensure_test.db")]
+            calls.append(sql)
+            return []
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+    store_ext._ENSURED.clear()
+    store_ext.ensure(Fake())
+    first = len(calls)
+    assert first > 0, "首次应执行建表语句"
+    store_ext.ensure(Fake())
+    assert len(calls) == first, "第二次连接不应重复执行 DDL"
+
+
+def test_audit_does_not_break_tool_on_lock():
+    """审计是旁路记录，写不进去不能让工具调用失败。"""
+    import sqlite3
+    from mcp_server import tools as T
+
+    class FakeConn:
+        def execute(self, *a, **k):
+            raise sqlite3.OperationalError("database is locked")
+
+        def rollback(self):
+            pass
+
+    T._audit(FakeConn(), "x", {}, "ok", "s")  # 不应抛异常

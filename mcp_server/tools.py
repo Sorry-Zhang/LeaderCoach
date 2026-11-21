@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+import sys
 import threading
 import uuid
 from datetime import date, datetime, timedelta
@@ -34,7 +36,18 @@ def _src(cfg: dict | None = None) -> str:
     return dbmod.active_source(cfg or _cfg)
 
 def _audit(conn, tool, params, status, summary):
-    dbmod.audit(conn, tool, "chat", params, status, summary)
+    """写审计日志。审计是旁路记录，写不进去也不该让工具调用失败——
+    同步占着写锁时它曾经把 get_daily_brief 整个拖崩。"""
+    try:
+        dbmod.audit(conn, tool, "chat", params, status, summary)
+    except sqlite3.OperationalError as e:
+        if "locked" not in str(e).lower():
+            raise
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        print(f"[warn] 审计日志写入跳过（数据库忙）：{tool} {status}", file=sys.stderr)
 
 def _upgrade_s2(conn) -> bool:
     row = conn.execute("SELECT value FROM meta WHERE key='red_s_state'").fetchone()
@@ -106,10 +119,18 @@ def _validation_ctx(conn, week_start: str) -> dict:
 
 @mcp.tool()
 def get_daily_brief(date: Optional[str] = None) -> dict:
+    """当日简报。会重算引擎输出（有写操作），因此同步正在写库时可能短暂拿不到锁。"""
     conn = _conn()
     try:
         d = (date or datetime.now().date().isoformat())[:10]
-        brief = dailymod.build_daily_brief(conn, _cfg, d)
+        try:
+            brief = dailymod.build_daily_brief(conn, _cfg, d)
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e).lower():
+                raise
+            return {"error": "E_DB_BUSY",
+                    "message": "数据库正被同步任务写入，简报暂时算不出来。等同步结束后重试；"
+                               "用 get_sync_status 能看到 elapsed_s 与 progress.stage。"}
         _audit(conn, "get_daily_brief", {"date": d}, "ok", "简报已生成")
         return brief
     finally:
@@ -182,23 +203,43 @@ def get_sync_status() -> dict:
         last_sync = conn.execute("SELECT value FROM meta WHERE key='last_sync_at'").fetchone()
         # 固定用当天，并把日期一并返回：与 get_daily_brief 同源同参，
         # 避免两边口径不一致（曾经出现过 streak/last_input 两边不同的情况）。
+        # 只读统计，不调 build_daily_brief：后者会写 engine_daily，同步进行中会撞
+        # database is locked，把一个"查状态"的接口变成报错源。
         day = datetime.now().date().isoformat()
-        brief = dailymod.build_daily_brief(conn, _cfg, day)
-        logging = dict(brief["data_quality"]["logging"])
-        logging["as_of"] = day
+        logging = dailymod.logging_stats(conn, _cfg, day)
         from core import store_ext
         # sqlite3.Row 不能直接序列化（会变成 "<sqlite3.Row object at 0x...>"）
         obs = conn.execute("SELECT value FROM meta WHERE key='obs_state'").fetchone()
         _reconcile_sync_jobs(conn)
+        jobs = _recent_sync_jobs(5)
+        active = [j for j in jobs if j.get("status") in ("running", "queued")]
+        stat = _sync_history_stats()
+        # 明确告诉调用方「现在能不能拿同步说事」，避免它看到 running 就断定失败。
+        if active:
+            verdict = "syncing"
+            advice = ("有同步任务在进行中，属正常状态：请按 elapsed_s 与 progress.stage 判断进展，"
+                      "不要因为 status=running 就认为卡死或登录失效。")
+            if stat:
+                advice += (f"单次同步历史中位 {stat['median_s']:.0f} 秒、"
+                           f"最慢 {stat['max_s']:.0f} 秒。")
+        elif last_sync:
+            verdict = "idle"
+            advice = "当前无同步任务在进行。"
+        else:
+            verdict = "never"
+            advice = "还没有成功同步过。"
         return {
             "last_sync_at": last_sync["value"] if last_sync else None,
+            "sync_verdict": verdict,
+            "sync_advice": advice,
+            "expected_sync_seconds": stat or None,
             "logging": logging,
             "obs_state": obs["value"] if obs else None,
             "activity_count": conn.execute(
                 "SELECT COUNT(*) c FROM activities WHERE source=?", (_src(),)).fetchone()["c"],
             "strength_count": conn.execute("SELECT COUNT(*) c FROM strength_sessions").fetchone()["c"],
             "coverage": store_ext.stats(conn, _src()),
-            "sync_jobs": _recent_sync_jobs(3),
+            "sync_jobs": jobs,
         }
     finally:
         conn.close()
@@ -213,17 +254,20 @@ _SYNC_RUN_LOCK = threading.Lock()
 # 进程被杀（重启/崩溃）时后台线程会一起消失，sync_jobs 里就留下永久的
 # "running" 僵尸行。启动时把「内存里没有 + 已启动超过阈值」的 running 收成
 # interrupted，避免状态面板永远显示「同步卡住」。
-_STALE_JOB_MINUTES = 30
+# 心跳超过这个时长没有更新，才认为任务已死。正常同步每几秒就会刷一次心跳，
+# 因此这里可以设得比较短（2 分钟），不必再容忍半小时的假「正在同步」。
+_STALE_JOB_MINUTES = 2
 
 
 def _reconcile_sync_jobs(conn=None) -> int:
-    """回收僵尸同步任务：内存中不存在、且启动超过阈值的 running 行记为 interrupted。"""
+    """回收僵尸同步任务：内存里没有、且心跳超过阈值的 running 行记为 interrupted。"""
     owned = set()
     with _SYNC_LOCK:
         owned = {k for k, v in _SYNC_JOBS.items() if v.get("status") == "running"}
     cutoff = (datetime.now() - timedelta(minutes=_STALE_JOB_MINUTES)).isoformat(timespec="seconds")
+    # 优先用心跳；老数据没有 heartbeat_at 时退回 started_at
     sql = ("SELECT job_id, started_at FROM sync_jobs WHERE status='running' "
-           "AND COALESCE(started_at,'') < ?")
+           "AND COALESCE(heartbeat_at, started_at, '') < ?")
     own_conn = conn is None
     try:
         c = _conn() if own_conn else conn
@@ -265,16 +309,19 @@ def _sync_job_persist(conn, j: dict) -> None:
     """把同步任务状态写进 sync_jobs 表，进程重启后仍可回溯。"""
     try:
         res = j.get("result")
+        hb = j.get("heartbeat_at") or datetime.now().isoformat(timespec="seconds")
         conn.execute(
             "INSERT INTO sync_jobs(job_id, status, started_at, finished_at, elapsed_s, "
-            "days, download_fit, full, error, result) VALUES(?,?,?,?,?,?,?,?,?,?) "
+            "days, download_fit, full, error, result, heartbeat_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(job_id) DO UPDATE SET status=excluded.status, "
             "finished_at=excluded.finished_at, elapsed_s=excluded.elapsed_s, "
-            "error=excluded.error, result=excluded.result",
+            "error=excluded.error, result=excluded.result, "
+            "heartbeat_at=excluded.heartbeat_at",
             (j["job_id"], j.get("status"), j.get("started_at"), j.get("finished_at"),
              j.get("elapsed_s"), j.get("days"), int(bool(j.get("download_fit"))),
              int(bool(j.get("full"))), j.get("error"),
-             json.dumps(res, ensure_ascii=False) if res else None))
+             json.dumps(res, ensure_ascii=False) if res else None, hb))
     except Exception:  # noqa: BLE001
         pass
 
@@ -291,11 +338,46 @@ def _sync_job_write(j: dict) -> None:
         pass
 
 
+def _sync_history_stats() -> dict:
+    """历史同步耗时统计，给调用方一个「多久算正常」的参照。"""
+    try:
+        conn = _conn()
+        try:
+            vals = [r[0] for r in conn.execute(
+                "SELECT elapsed_s FROM sync_jobs WHERE elapsed_s IS NOT NULL "
+                "AND status='done' ORDER BY started_at DESC LIMIT 20") if r[0]]
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        vals = []
+    if not vals:
+        return {}
+    vals.sort()
+    return {"samples": len(vals), "median_s": round(vals[len(vals) // 2], 1),
+            "max_s": round(vals[-1], 1)}
+
+
 def _sync_job_summary(j: dict) -> dict:
-    """只保留关键字段，result 里的 coverage 太大，挑有用的部分返回。"""
+    """只保留关键字段，result 里的 coverage 太大，挑有用的部分返回。
+
+    running 的任务必须给出「已经跑了多久」和「跑到哪一步」，否则调用方看到
+    status=running 却没有任何时间信息，只能瞎猜是正常还是卡死——实测因此
+    误判过「同步卡住、插件登录失效」（实际 3 分钟就正常完成了）。
+    """
     item = {k: j.get(k) for k in
             ("job_id", "status", "started_at", "finished_at", "days",
              "download_fit", "full", "error", "elapsed_s")}
+    st = j.get("started_at")
+    if j.get("status") in ("running", "queued") and st:
+        try:
+            begin = datetime.fromisoformat(st)
+            item["elapsed_s"] = round((datetime.now() - begin).total_seconds(), 1)
+        except (TypeError, ValueError):
+            pass
+    if j.get("progress"):
+        item["progress"] = j["progress"]
+    if j.get("queued_behind"):
+        item["queued_behind"] = j["queued_behind"]
     res = j.get("result")
     if isinstance(res, str):
         try:
@@ -375,15 +457,30 @@ def _finalize_sync(box: dict, days: int) -> dict:
 
 
 def _start_sync_job(days: int, download_fit: bool, full: bool) -> dict:
-    jid = f"sync-{datetime.now().strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
     started = datetime.now()
+    # 已经有同参数任务在跑/排队时直接复用，避免重复触发（曾出现同参数开两个任务，
+    # 两个都显示 running，看起来像「都卡住了」）。
+    with _SYNC_LOCK:
+        for k, v in _SYNC_JOBS.items():
+            if (v.get("status") in ("running", "queued")
+                    and v.get("days") == days
+                    and bool(v.get("download_fit")) == bool(download_fit)
+                    and bool(v.get("full")) == bool(full)):
+                return {"reused": True, **_sync_job_summary(dict(v)),
+                        "hint": "已有相同参数的同步任务在进行中，已复用该任务，不要重复启动。"}
+        busy = [v for v in _SYNC_JOBS.values() if v.get("status") == "running"]
+    jid = f"sync-{started.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
     with _SYNC_LOCK:
         if len(_SYNC_JOBS) > _SYNC_KEEP:
             for k in sorted(_SYNC_JOBS, key=lambda k: _SYNC_JOBS[k].get("started_at") or "")[:-_SYNC_KEEP]:
                 _SYNC_JOBS.pop(k, None)
-        _SYNC_JOBS[jid] = {"job_id": jid, "status": "running", "days": days,
+        _SYNC_JOBS[jid] = {"job_id": jid,
+                           "status": "queued" if busy else "running",
+                           "days": days,
                            "download_fit": bool(download_fit), "full": bool(full),
                            "started_at": started.isoformat(timespec="seconds")}
+        if busy:
+            _SYNC_JOBS[jid]["queued_behind"] = busy[0].get("job_id")
     try:
         conn = _conn()
         try:
@@ -394,10 +491,35 @@ def _start_sync_job(days: int, download_fit: bool, full: bool) -> dict:
     except Exception:  # noqa: BLE001
         pass
 
+    hb_state = {"last_write": 0.0}
+
+    def _on_progress(stage: str, info: dict) -> None:
+        import time as _time
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        with _SYNC_LOCK:
+            j = _SYNC_JOBS.get(jid)
+            if not j:
+                return
+            j["progress"] = {"stage": stage, "at": now_iso, **(info or {})}
+            j["heartbeat_at"] = now_iso
+            snap = dict(j)
+        # 心跳落库节流到 5 秒一次，避免密集 INSERT 拖慢同步
+        if _time.time() - hb_state["last_write"] >= 5:
+            hb_state["last_write"] = _time.time()
+            _sync_job_write(snap)
+
     def _worker():
         try:
             with _SYNC_RUN_LOCK:  # 串行执行，避免两个同步抢同一个插件会话
-                box = _run_sync_blocking(days, download_fit, full=full, timeout=7200)
+                # 拿到锁才真正开跑；之前可能一直在排队
+                with _SYNC_LOCK:
+                    j = _SYNC_JOBS.get(jid)
+                    if j:
+                        j["status"] = "running"
+                        j.pop("queued_behind", None)
+                        j["started_at"] = datetime.now().isoformat(timespec="seconds")
+                box = _run_sync_blocking(days, download_fit, full=full, timeout=7200,
+                                         progress_cb=_on_progress)
             res = _finalize_sync(box, days)
             with _SYNC_LOCK:
                 _SYNC_JOBS[jid].update(
@@ -416,13 +538,22 @@ def _start_sync_job(days: int, download_fit: bool, full: bool) -> dict:
             _sync_job_write(snap)
 
     threading.Thread(target=_worker, daemon=True, name=jid).start()
-    return {"job_id": jid, "status": "running", "days": days,
+    stat = _sync_history_stats()
+    hint = ("同步已在后台启动，不会阻塞对话。用 get_sync_status() 轮询同名 job_id；"
+            "status 为 running/queued 都属正常，看 elapsed_s 与 progress.stage 判断进展。")
+    if stat:
+        hint += (f" 单次同步历史中位 {stat['median_s']:.0f} 秒、最慢 {stat['max_s']:.0f} 秒，"
+                 "超过这个量级再考虑是否异常。")
+    return {"job_id": jid,
+            "status": "queued" if _SYNC_JOBS.get(jid, {}).get("status") == "queued" else "running",
+            "days": days,
             "started_at": started.isoformat(timespec="seconds"),
-            "hint": "同步已在后台启动，不会阻塞对话。用 get_sync_status() 轮询同名 job_id，"
-                    "status=done 时看 result（splits 为本次回填的分段条数）。"}
+            "expected_seconds": stat or None,
+            "hint": hint}
 
 
-def _run_sync_blocking(days: int, download_fit: bool, full: bool = True, timeout: int = 1800):
+def _run_sync_blocking(days: int, download_fit: bool, full: bool = True,
+                       timeout: int = 1800, progress_cb=None):
     """在独立线程中执行同步：MCP 工具运行在事件循环内，不能直接 asyncio.run。
 
     full=True 走 ingest.plugin_full（插件全部只读工具 + 原始存档）；
@@ -444,7 +575,7 @@ def _run_sync_blocking(days: int, download_fit: bool, full: bool = True, timeout
             plugin_full.DEFAULTS["node"], plugin_full.DEFAULTS["mcp_js"],
             plugin_full.DEFAULTS["session"], plugin_full.DEFAULTS["username"],
             plugin_full.DEFAULTS["region"], plugin_full.DEFAULTS["account"],
-            plugin_full.DEFAULTS["fit_dir"])
+            plugin_full.DEFAULTS["fit_dir"], progress_cb=progress_cb)
 
     def _legacy():
         from ingest import plugin_bridge

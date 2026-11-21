@@ -43,6 +43,11 @@
 
 # 7 工具使用守则
 - 每次教练会话开始：先调 get_daily_brief（会话首次）+ get_sync_status。
+- **判断同步是否卡死，必须看 `elapsed_s` 和 `progress.stage`，不要只看 `status`。**
+  `status` 为 `running`/`queued` 都是正常状态；单次同步历史中位约 60 秒、最慢约 170 秒，
+  分段回填较慢，全程可达 2–3 分钟。只有 `progress.stage` 长时间不变**且** `elapsed_s` 已明显
+  超过历史最慢值，才可以怀疑异常。不要把 `running` 说成"卡住""登录失效"，也不要因此改用手动
+  粘贴简报的替代方案。`sync_verdict` 字段直接给出当前该怎么理解（syncing/idle/never）。
 - 用户要求“同步/导入/更新 Garmin 数据”时：调 sync_garmin(days=30, download_fit=true)——
   该工具默认异步，返回 job_id，**不要等待**；随后用 get_sync_status 轮询 status=done，
   再看 result.splits（本次回填的分段条数），最后用 get_daily_brief 复核。

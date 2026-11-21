@@ -9,7 +9,7 @@
 数据源按 `source` 隔离（不同设备的 HRV / 静息心率定义不同，基线不能混算），
 目前接入 Garmin（`garmin-coach`）与 COROS（`coros-coach`），两者共用同一个库与同一套 `core/`。
 
-> 术语说明：代码与文档里的 **训练预测**（`training_forecast`，编号 G1–G10）指"今天可能
+> 术语说明：代码与文档里的 **训练预测**（`training_forecast`，编号 G1–G11）指"今天可能
 > 需要调整的情况"，不是安全审查；**主观记录**（`logging`）指每日主观状态与补录节奏；
 > **训练安排**代替了早期的"处方"说法。数据库列名 `gates_triggered` 属于历史字段，含义
 > 与训练预测相同，保留只为兼容旧数据。
@@ -17,6 +17,56 @@
 ![Training load vs HRV deviation](assets/load_vs_hrv.png)
 
 > 单被试真实数据；横轴为相对天数，纵轴为标准化值，日期与绝对值已隐去。
+
+## 假设账本
+
+`docs/hypotheses.md` 记录每个假设的**判据、对照、混杂、失败形态、结论与复现命令**。
+规则：先写判据再看数据；不可识别 ≠ 已否定；不通过就不进模型。
+来源是同一个错误犯了三次（海拔 / 湿度 / 高温）——都是"比较设计不成立"，
+而不是数据错。
+
+## 训练配速处方
+
+```powershell
+# 查看当前锚点与配速
+D:\LeaderCoach\.venv\Scripts\python.exe -m core.paces --show
+
+# 写入锚点（一次成绩）；--dry-run 只换算不写库
+D:\LeaderCoach\.venv\Scripts\python.exe -m core.paces --anchor 10k=41:30 --source "2026-11-03 比赛" --note "非全力"
+
+# 没有全力计时：用历史稳态跑反解（加 --save 才写库）
+D:\LeaderCoach\.venv\Scripts\python.exe -m core.paces --estimate
+D:\LeaderCoach\.venv\Scripts\python.exe -m core.paces --estimate --save
+
+# 删除锚点（计划会显示「未设锚点」）
+D:\LeaderCoach\.venv\Scripts\python.exe -m core.paces --clear
+```
+
+不带任何参数时只跑自检，不访问数据库。
+
+由锚点成绩反解 VDOT，给出 E/M/T/I/R 五区配速与可执行处方
+（如 `5–6 × 1000 m @ 3:41–3:47 /km，慢跑 90 s`）。
+**没有锚点时拒绝输出**，计划里会显示「未设锚点：无法给出配速」，不编数字。
+
+- 锚点存 `meta['pace_anchor']`（不动 v1.7 DDL），带 `is_maximal` 标记；
+- 模板 `T1/T2/T3` 的跑步槽位有 `pace_zone`，`ml/today` / `ml/plan_audit` 会渲染处方；
+- `structure` 被 `adapt_week` 改写时配速区会跟着变（intervals→I、threshold→T）；
+- 长跑用 `L` 区（以 E 为底，末段可提 M），**不是** M 配速。
+
+诊断为什么需要它：`python -m ml.training_audit`（见 `docs/hypotheses.md` H-009/H-010/H-011）。
+
+## 训练预测项的 `severity`（v1.13 新增）
+
+每个预测项都可带 `severity` 字段，缺省视为 `enforce`（向后兼容）：
+
+| severity | 含义 | 是否改计划 |
+|---|---|---|
+| `enforce` | 真拦截/降级 | 是 |
+| `observe` | 只提示不改 | 否 |
+| `info` | 纯信息（正面的） | 否 |
+
+`ml/today.apply_gates` 与 `ml/plan_audit` 都只对 `enforce` 项生效，
+`observe`/`info` 项在审计里单独列为 `observed`。
 
 ## 版本迭代
 
@@ -36,7 +86,7 @@ MCP 的能力和使用范围会根据后续版本的需求不断完善、更新�
 | 采集  | `ingest/`                            | Garmin 插件 MCP、FIT/CSV 解析、天气      |
 | 观测  | `ml/features.py`、`core/daily.py`     | 日面板、HRV 偏离、CTL/ATL/TSB、ACWR      |
 | 模型  | `ml/`                                | Ridge / GBM、walk-forward；当前为研究原型 |
-| 控制  | `core/engine.py`、`core/templates.py` | G1–G10 训练预测、T1–T6 模板               |
+| 控制  | `core/engine.py`、`core/templates.py` | G1–G11 训练预测、T1–T6 模板               |
 | 解释  | `coach/`                             | LLM 只做调整与解释                      |
 
 ## 数据
@@ -219,6 +269,12 @@ MCP 工具：
 - 睡眠支柱改用 `sleep_state_score`，替代原来"睡了几小时"的绝对插值（缺该分数时自动退回）。
 - 观察结果（6–10 月 149 天）：按 `min(p10, 60)` 共有 **11 天**满足条件，
   0 天真正拦截（`sleep_g8_enforced` 全为 0）。这些天将作为后续验证的候选样本。
+- 训练预测 **G11（主观强度残差）默认是观察模式**（`training_forecast.rpe_residual_mode`）：
+  它用 `%HRR + 折点 + 时长 + 相对配速` 预测 RPE，取「实际 − 预测」的残差。
+  残差与负荷按构造正交，所以测的是「比预期累多少」，不是「有多累」。
+  偏高（≥ +1.5 分）提示恢复不足；偏低（≤ −1.5 分）只作信息项，**永不降级**。
+  拟合时排除 RPE=1/10（端点是类别：实测 RPE=10 的 18 场里 17 场 %HRR<0.85），
+  残差 SD 因此从 2.44 降到 1.51。详见 `docs/g11_rpe_residual.md`。
 - 训练预测 G8 默认处于**观察模式**（`sleep.g8_mode = "observe"`）：触发条件是
   `睡眠状态分 < min(个人 28 天 p10, 绝对下限 60)`，命中时只把 `sleep_g8_triggered=1`
   及阈值写进 `garmin_metrics` 和简报，**不改变当天训练安排**。要真正拦截，需显式把
@@ -314,6 +370,11 @@ tests/      引擎与 schema 测试
 
 ## 更新
 
+- 2026-11-21（v1.17）：修复同步状态误导。`get_sync_status` 对进行中的任务现在返回实时
+  `elapsed_s` 与 `progress.stage`（连接/采集/解析/分段），并给出 `sync_verdict` 与历史耗时基准；
+  同参数任务自动复用，并发任务标 `queued`。同时修掉同步期间的 `database is locked`：状态接口
+  不再调用会写库的 `build_daily_brief`、建表迁移改为每进程一次且遇锁不阻断、分段回填分批提交、
+  审计写入失败不再影响主流程。此前这些会让「查状态」和「取简报」在同步时双双报错，看起来像卡死。
 - 2026-11-12（v1.16）：`SCHEMA_VERSION` 升至 **1.8**。上一版改了 DDL（四张表主键加
   `source`）却没跟着升号，会让 `verify` / `check_version` 显示旧值而误导排查；
   现在迁移完成时会自动补上版本戳，且迁移只复制两表都有的列，从更老版本升上来

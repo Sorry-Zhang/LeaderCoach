@@ -168,8 +168,16 @@ def compute_engine_daily(conn, cfg: dict, day: str) -> dict:
         except Exception:
             pass
 
+    # G11：主观强度残差（只用当天之前的已标注活动，不看当天课表）
+    try:
+        from . import rpe_residual
+        rpe_res = rpe_residual.explain(conn, cfg, day)
+    except Exception:  # noqa: BLE001
+        rpe_res = {"available": False, "reason": "rpe_residual 计算失败", "level": "unknown"}
+
     forecast_ctx = {
         "tsb": tsb, "acwr": acwr, "readiness": readiness["score"],
+        "rpe_residual": rpe_res,
         "sleep_hours": sleep_h, "sleep_state_score": sleep_state.get("score"),
         "sleep_g8_mode": sleep_state["g8"]["mode"],
         "sleep_g8_enforced": sleep_state["g8"]["enforced"],
@@ -242,6 +250,27 @@ def compute_engine_daily(conn, cfg: dict, day: str) -> dict:
     row["rhr_dev_pct"] = rhr_dev
     return row
 
+def _logging_stats(conn, cfg: dict, day: str) -> dict:
+    """主观记录情况统计。**纯只读**，不触发任何引擎写入。
+
+    抽出来的原因：get_sync_status 只要这几个数，却曾直接调用 build_daily_brief，
+    而后者会 compute_engine_daily → INSERT INTO engine_daily。同步任务正在写库时，
+    这个"状态查询"就会撞上 database is locked 而报错，看起来像同步卡死。
+    """
+    row = conn.execute(
+        "SELECT date FROM subjective ORDER BY date DESC LIMIT 1").fetchone()
+    last_input = row["date"] if row else None
+    streak = _streak_days(conn, day)
+    escalation = _escalation(conn, cfg, day, streak)
+    return {"subjective_streak_days": streak, "last_input": last_input,
+            "escalation_level": escalation, "as_of": day}
+
+
+def logging_stats(conn, cfg: dict, day: str | None = None) -> dict:
+    """对外暴露的只读版本（供 MCP 状态类接口使用）。"""
+    return _logging_stats(conn, cfg, day or date.today().isoformat())
+
+
 def build_daily_brief(conn, cfg: dict, day: str | None = None) -> dict:
     day = day or date.today().isoformat()
     eng = compute_engine_daily(conn, cfg, day)
@@ -254,11 +283,10 @@ def build_daily_brief(conn, cfg: dict, day: str | None = None) -> dict:
         "SELECT start_date, end_date FROM cycle_periods ORDER BY start_date").fetchall()]
     cycle = cyclemod.predict(date.fromisoformat(day), periods)
 
-    sub_rows = conn.execute(
-        "SELECT date FROM subjective ORDER BY date DESC LIMIT 1").fetchone()
-    last_input = sub_rows["date"] if sub_rows else None
-    streak = _streak_days(conn, day)
-    escalation = _escalation(conn, cfg, day, streak)
+    logging_stats = _logging_stats(conn, cfg, day)
+    last_input = logging_stats["last_input"]
+    streak = logging_stats["subjective_streak_days"]
+    escalation = logging_stats["escalation_level"]
 
     recent = [dict(r) for r in conn.execute(
         "SELECT sport_id, substr(start_time,1,10) AS date, duration_min, rpe, srpe_au, "
