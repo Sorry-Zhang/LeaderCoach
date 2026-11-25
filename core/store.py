@@ -154,18 +154,29 @@ def log_activity_rpe(conn, cfg: dict, day: str, sport_id: str, rpe: int,
             "srpe_au": load["srpe_au"], "load_final": load["load_final"]}
 
 def upsert_subjective(conn, day: str, soreness, sleep_feel, note, injury_flag: bool,
-                      alcohol_units=None, caffeine_mg=None, stress=None) -> None:
+                      alcohol_units=None, caffeine_mg=None, stress=None,
+                      source: str | None = None) -> None:
+    """写入主观记录。
+
+    source：'user'（当天真实记录）/ 'backfill'（事后补录）/ 'derived'（引擎推算）。
+    不传时按「记录日期是否就是今天」自动判定——补录不能算进"当天记录了"。
+    已有行若是 user 而被补录覆盖，来源不会被降级。
+    """
+    if source is None:
+        source = "user" if day[:10] == datetime.now().date().isoformat() else "backfill"
     conn.execute(
         "INSERT INTO subjective(date, soreness, sleep_feel, note, injury_flag, created_at, "
-        "alcohol_units, caffeine_mg, stress) VALUES(?,?,?,?,?,?,?,?,?) "
+        "alcohol_units, caffeine_mg, stress, source) VALUES(?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(date) DO UPDATE SET soreness=excluded.soreness, "
         "sleep_feel=excluded.sleep_feel, note=excluded.note, "
         "injury_flag=excluded.injury_flag, created_at=excluded.created_at, "
         "alcohol_units=COALESCE(excluded.alcohol_units, subjective.alcohol_units), "
         "caffeine_mg=COALESCE(excluded.caffeine_mg, subjective.caffeine_mg), "
-        "stress=COALESCE(excluded.stress, subjective.stress)",
+        "stress=COALESCE(excluded.stress, subjective.stress), "
+        "source=CASE WHEN subjective.source='user' THEN 'user' "
+        "            ELSE COALESCE(excluded.source, subjective.source) END",
         (day, soreness, sleep_feel, note, int(bool(injury_flag)), _now(),
-         alcohol_units, caffeine_mg, stress))
+         alcohol_units, caffeine_mg, stress, source))
     conn.commit()
 
 def log_strength_row(conn, cfg: dict, day, exercise_id, pattern, sets, reps, duration_s,

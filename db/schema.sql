@@ -168,7 +168,9 @@ date TEXT PRIMARY KEY,
 soreness INTEGER CHECK (soreness BETWEEN 0 AND 10),
 sleep_feel INTEGER CHECK (sleep_feel BETWEEN 1 AND 5),
 note TEXT, injury_flag INTEGER DEFAULT 0,
-created_at TEXT);
+created_at TEXT,
+-- user=当天真实记录 / backfill=事后补录 / derived=引擎推算
+source TEXT);
 
 -- ═══ 追加列（v1.7 → v1.8）：时变混杂日志 ═══
 -- alcohol_units: 标准杯数（1 杯 ≈ 14 g 纯酒精）

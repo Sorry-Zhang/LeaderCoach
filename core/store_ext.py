@@ -85,6 +85,22 @@ def _db_key(conn) -> str:
     return ""
 
 
+def _core_schema_ready(conn) -> bool:
+    """核心表（v1.7 schema.sql）是否已载入。
+
+    init_db() 会先 get_conn() 再执行 schema.sql，那一次 ensure 时核心表还不存在，
+    迁移一个都做不了。如果此时就写进 _ENSURED，之后建表完成也不会再迁——
+    新建库会永久缺列。因此只在核心表就绪后才缓存。
+    """
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+            "AND name IN ('activities','subjective','daily_metrics')").fetchone()
+        return int(row[0]) >= 3
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def ensure(conn) -> None:
     key = _db_key(conn)
     if key and key in _ENSURED:
@@ -95,6 +111,7 @@ def ensure(conn) -> None:
         _migrate_split_columns(conn)
         _migrate_grade_columns(conn)
         _migrate_sync_job_columns(conn)
+        _migrate_subjective_source(conn)
         conn.commit()
     except Exception as e:  # noqa: BLE001
         # 拿不到写锁（同步进行中）时不要阻断连接：表在早前已经建好，
@@ -106,8 +123,40 @@ def ensure(conn) -> None:
         if "locked" not in str(e).lower():
             raise
         return
-    if key:
+    # 只有核心表已就绪（迁移真正做完）才缓存，避免新建库跳过迁移
+    if key and _core_schema_ready(conn):
         _ENSURED.add(key)
+
+
+def _migrate_subjective_source(conn) -> None:
+    """给 subjective 加 source 列，区分「当天真实记录」与「事后补录/引擎推算」。
+
+    之前没有这个列，于是「连续记录天数」把补录的行也算进去：库里从 10-29 起连续
+    28 天都有行，但其中一多半是隔了几天才补写的（例如 10-29~11-02 五条都在 11-03
+    一次性写入）。计数器因此报 28 天，而用户当天真正记录的只有一部分。
+
+    存量数据按「创建日期是否等于记录日期」推断：同一天 → user，晚于 → backfill。
+    """
+    try:
+        have = {r[1] for r in conn.execute("PRAGMA table_info(subjective)")}
+    except Exception:  # noqa: BLE001
+        return
+    if not have:
+        return
+    if "source" not in have:
+        conn.execute("ALTER TABLE subjective ADD COLUMN source TEXT")
+        conn.execute(
+            "UPDATE subjective SET source = CASE "
+            " WHEN created_at IS NULL THEN 'user' "
+            " WHEN substr(created_at,1,10) = date THEN 'user' "
+            " ELSE 'backfill' END")
+    # 已有的 derived 约定：note 里标注了推算来源的一律记为 derived
+    try:
+        conn.execute(
+            "UPDATE subjective SET source='derived' "
+            "WHERE source <> 'derived' AND note LIKE '%derived%'")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _migrate_sync_job_columns(conn) -> None:

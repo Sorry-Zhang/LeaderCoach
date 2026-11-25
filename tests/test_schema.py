@@ -221,12 +221,21 @@ def test_store_ext_ensure_runs_once_per_process():
 
     calls = []
 
+    class Cur(list):
+        """能当可迭代对象用，也能 fetchone（代码里两种写法都有）。"""
+        def fetchone(self):
+            return self[0] if self else None
+
     class Fake:
         def execute(self, sql):
             if sql.startswith("PRAGMA database_list"):
-                return [(0, "main", "C:/tmp/ensure_test.db")]
+                return Cur([(0, "main", "C:/tmp/ensure_test.db")])
+            if "sqlite_master" in sql:      # 模拟核心表已就绪
+                return Cur([(3,)])
+            if sql.startswith("PRAGMA table_info"):
+                return Cur([])
             calls.append(sql)
-            return []
+            return Cur([])
 
         def commit(self):
             pass
@@ -255,3 +264,112 @@ def test_audit_does_not_break_tool_on_lock():
             pass
 
     T._audit(FakeConn(), "x", {}, "ok", "s")  # 不应抛异常
+
+
+def _tmp_cfg():
+    import shutil
+    import tempfile
+    from pathlib import Path
+    from core import db as dbmod
+    from core.config import load_config
+
+    root = Path(__file__).resolve().parent.parent
+    tmp = Path(tempfile.mkdtemp(prefix="coach_streak_"))
+    (tmp / "db").mkdir()
+    shutil.copy(root / "db" / "schema.sql", tmp / "db" / "schema.sql")
+    shutil.copy(root / "db" / "seed.sql", tmp / "db" / "seed.sql")
+    base = load_config()
+    cfg = {**base, "_root": str(tmp), "paths": dict(base["paths"], db="db/coach.db")}
+    dbmod.init_db(cfg)
+    return cfg, dbmod.get_conn(cfg)
+
+
+def test_streak_ignores_backfilled_rows():
+    """连续记录天数只算当天真实记录：补录能把数据补上，补不上「当天没记」。"""
+    from core import daily, store
+
+    cfg, conn = _tmp_cfg()
+    try:
+        # 连续 5 天都有行，但只有最后 2 天是当天记的
+        for d in ("2026-11-21", "2026-11-22", "2026-11-23"):
+            conn.execute(
+                "INSERT INTO subjective(date, soreness, sleep_feel, source) VALUES(?,?,?,?)",
+                (d, 3, 3, "backfill"))
+        for d in ("2026-11-24", "2026-11-25"):
+            conn.execute(
+                "INSERT INTO subjective(date, soreness, sleep_feel, source) VALUES(?,?,?,?)",
+                (d, 3, 3, "user"))
+        conn.commit()
+        assert daily._streak_days(conn, "2026-11-25", user_only=True) == 2
+        assert daily._streak_days(conn, "2026-11-25", user_only=False) == 5
+    finally:
+        conn.close()
+
+
+def test_streak_broken_by_missing_day():
+    from core import daily
+
+    cfg, conn = _tmp_cfg()
+    try:
+        for d in ("2026-11-23", "2026-11-25"):
+            conn.execute(
+                "INSERT INTO subjective(date, soreness, sleep_feel, source) VALUES(?,?,?,?)",
+                (d, 3, 3, "user"))
+        conn.commit()
+        assert daily._streak_days(conn, "2026-11-25") == 1
+    finally:
+        conn.close()
+
+
+def test_upsert_subjective_marks_backfill_for_past_date():
+    """给过去的日期写记录应标 backfill，不能当成「当天记录了」。"""
+    import datetime
+    from core import store
+
+    cfg, conn = _tmp_cfg()
+    try:
+        today = datetime.date.today()
+        past = (today - datetime.timedelta(days=3)).isoformat()
+        store.upsert_subjective(conn, past, 3, 3, "补录", False)
+        src = conn.execute("SELECT source FROM subjective WHERE date=?", (past,)).fetchone()[0]
+        assert src == "backfill"
+
+        store.upsert_subjective(conn, today.isoformat(), 3, 3, "当天", False)
+        src = conn.execute("SELECT source FROM subjective WHERE date=?",
+                           (today.isoformat(),)).fetchone()[0]
+        assert src == "user"
+    finally:
+        conn.close()
+
+
+def test_backfill_does_not_downgrade_user_record():
+    """同一天先当天记录、后被补录覆盖时，来源应保持 user。"""
+    import datetime
+    from core import store
+
+    cfg, conn = _tmp_cfg()
+    try:
+        today = datetime.date.today().isoformat()
+        store.upsert_subjective(conn, today, 3, 3, "当天", False, source="user")
+        store.upsert_subjective(conn, today, 4, 4, "后改", False, source="backfill")
+        src = conn.execute("SELECT source FROM subjective WHERE date=?", (today,)).fetchone()[0]
+        assert src == "user"
+    finally:
+        conn.close()
+
+
+def test_logging_stats_exposes_both_streaks():
+    from core import daily
+
+    cfg, conn = _tmp_cfg()
+    try:
+        conn.execute("INSERT INTO subjective(date, soreness, sleep_feel, source) "
+                     "VALUES('2026-11-25',3,3,'user')")
+        conn.commit()
+        st = daily.logging_stats(conn, cfg, "2026-11-25")
+        assert st["subjective_streak_days"] == 1
+        assert st["subjective_streak_days_any"] == 1
+        assert "subjective_days_backfilled" in st
+        assert "streak_note" in st
+    finally:
+        conn.close()

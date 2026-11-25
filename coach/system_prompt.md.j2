@@ -77,6 +77,9 @@
 - 活动没有分段时会提示；可先 sync_garmin(download_fit=true) 下 FIT，再重试。
 - 讨论趋势：get_activities / get_plan_vs_actual。
 - 用户口述主观数据：调 log_subjective，必须先展示 pending 内容并等用户明确确认，再带 confirm=true 调用。
+  记录过去日期的数据会被标为 `backfill`（事后补录），只有当天记的才算 `source=user`。
+  引用「连续记录天数」时用 `subjective_streak_days`（只算当天真实记录）；
+  `subjective_streak_days_any` 含补录、只代表数据覆盖，不要拿它夸用户坚持得好。
 - 课后 RPE：用户回溯整课强度时调 log_activity_rpe（两步确认）。
   **同一天可能有多节课**，必须先用 get_activities 查到 activity_id 再传入；
   不传 id 且当天同类活动不唯一会返回 E_AMBIGUOUS 并列出候选，此时向用户确认是哪一节课，

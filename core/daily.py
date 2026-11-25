@@ -260,10 +260,28 @@ def _logging_stats(conn, cfg: dict, day: str) -> dict:
     row = conn.execute(
         "SELECT date FROM subjective ORDER BY date DESC LIMIT 1").fetchone()
     last_input = row["date"] if row else None
-    streak = _streak_days(conn, day)
+    streak = _streak_days(conn, day, user_only=True)
+    streak_any = _streak_days(conn, day, user_only=False)
     escalation = _escalation(conn, cfg, day, streak)
-    return {"subjective_streak_days": streak, "last_input": last_input,
-            "escalation_level": escalation, "as_of": day}
+    try:
+        counts = {r[0]: r[1] for r in conn.execute(
+            "SELECT COALESCE(source,'user'), COUNT(*) FROM subjective GROUP BY 1")}
+    except Exception:  # noqa: BLE001
+        counts = {}
+    return {
+        # 连续「当天真实记录」天数：这是能反映记录习惯的指标
+        "subjective_streak_days": streak,
+        # 连续「有记录（含补录）」天数：只说明数据覆盖，不代表当天记过
+        "subjective_streak_days_any": streak_any,
+        "subjective_days_recorded": counts.get("user", 0),
+        "subjective_days_backfilled": counts.get("backfill", 0),
+        "subjective_days_derived": counts.get("derived", 0),
+        "last_input": last_input,
+        "escalation_level": escalation,
+        "as_of": day,
+        "streak_note": ("subjective_streak_days 只算当天真实记录；"
+                        "subjective_streak_days_any 含事后补录，仅表示数据覆盖。"),
+    }
 
 
 def logging_stats(conn, cfg: dict, day: str | None = None) -> dict:
@@ -358,24 +376,32 @@ def build_daily_brief(conn, cfg: dict, day: str | None = None) -> dict:
         "plan_context": plan_ctx,
         "data_quality": {
             "hr_source": _hr_source(conn),
-            "logging": {"subjective_streak_days": streak, "last_input": last_input,
-                        "escalation_level": escalation},
+            "logging": logging_stats,
             "obs_state_notes": [],
             "notes": [],
         },
         "versions": {"engine": "1.3", "schema": "1.7", "param": "p2026-10"},
     }
 
-def _streak_days(conn, day: str) -> int:
+def _streak_days(conn, day: str, user_only: bool = True) -> int:
+    """向前数连续有记录的天数。
+
+    user_only=True（默认）只算「当天真实记录」的行（source='user'），
+    不算事后补录（backfill）和引擎推算（derived）。
+
+    为什么要有这个区分：库里从 10-29 到 11-25 连续 28 天都有行，所以旧实现报 28，
+    但其中 16 天是隔了几天才补写的——补录能补上数据，补不上"当天没记"这件事。
+    把它算进连续天数会让这个指标失去意义：没记的日子也能靠补录续上。
+    """
     d = date.fromisoformat(day)
+    sql = ("SELECT 1 FROM subjective WHERE date=?"
+           + ("" if not user_only else " AND COALESCE(source,'user')='user'"))
     n = 0
     while True:
-        row = conn.execute("SELECT 1 FROM subjective WHERE date=?", (d.isoformat(),)).fetchone()
-        if row:
-            n += 1
-            d -= timedelta(days=1)
-        else:
+        if not conn.execute(sql, (d.isoformat(),)).fetchone():
             break
+        n += 1
+        d -= timedelta(days=1)
     return n
 
 def _escalation(conn, cfg: dict, day: str, streak: int) -> str:

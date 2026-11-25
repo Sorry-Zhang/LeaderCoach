@@ -370,6 +370,13 @@ tests/      引擎与 schema 测试
 
 ## 更新
 
+- 2026-11-25（v1.18）：修复「连续主观记录天数」虚高。`subjective` 新增 `source` 列
+  （user/backfill/derived），存量数据按「创建日期是否等于记录日期」回填来源。计数器原先
+  把事后补录也算成连续记录，报 28 天而其中 16 天是隔几天补写的；现在
+  `subjective_streak_days` 只算当天真实记录，另给 `subjective_streak_days_any`
+  表示数据覆盖（含补录），并附 `subjective_days_recorded / _backfilled` 明细，
+  `escalation_level` 改按严格口径计算。顺带修掉新建库永久缺列的隐患：
+  `store_ext.ensure` 原先在建表前就缓存「已完成」，导致 init_db 后的迁移被跳过。
 - 2026-11-21（v1.17）：修复同步状态误导。`get_sync_status` 对进行中的任务现在返回实时
   `elapsed_s` 与 `progress.stage`（连接/采集/解析/分段），并给出 `sync_verdict` 与历史耗时基准；
   同参数任务自动复用，并发任务标 `queued`。同时修掉同步期间的 `database is locked`：状态接口
