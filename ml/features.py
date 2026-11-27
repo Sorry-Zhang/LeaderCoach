@@ -32,6 +32,11 @@ def _activity_labels_by_day(conn) -> dict:
     return {r["date"]: (r["rpe"], r["feel"]) for r in rows}
 
 def _sleep_weekly_by_day(conn, days) -> dict:
+    """只广播**已结束**的自然周均值（strict `date_end < d`）。
+
+    旧实现对周内每一天都填本周 avg_hours——周三就能拿到周四~周日的睡眠，
+    那是未来信息。见 docs/eval_protocol.md §1。
+    """
     try:
         rows = conn.execute(
             "SELECT date_start, date_end, avg_hours FROM sleep_weekly").fetchall()
@@ -40,10 +45,19 @@ def _sleep_weekly_by_day(conn, days) -> dict:
     out = {}
     for d in days:
         s = d.strftime("%Y-%m-%d")
+        best = None
         for r in rows:
-            if r["date_start"] <= s <= r["date_end"]:
-                out[s] = r["avg_hours"]
-                break
+            end = r["date_end"]
+            if end is None or r["avg_hours"] is None:
+                continue
+            if end < s:  # 已结束才算可见
+                # 只接受「刚结束 7 天内」的值，避免陈旧周均值被无限外推
+                if (d - pd.Timestamp(end)).days > 8:
+                    continue
+                if best is None or end > best[0]:
+                    best = (end, r["avg_hours"])
+        if best is not None:
+            out[s] = best[1]
     return out
 
 def _action_by_day(conn, start: str, end: str) -> dict:
@@ -99,7 +113,7 @@ def build_panel(conn, start: str, end: str) -> pd.DataFrame:
     df["rhr"] = [dm.get(d.strftime("%Y-%m-%d"), {}).get("resting_hr") for d in idx]
     df["sleep"] = [dm.get(d.strftime("%Y-%m-%d"), {}).get("sleep_hours") for d in idx]
     sw = _sleep_weekly_by_day(conn, idx)
-    df["sleep_week_avg"] = [sw.get(d.strftime("%Y-%m-%d")) for d in idx]
+    df["sleep_week_cal"] = [sw.get(d.strftime("%Y-%m-%d")) for d in idx]
     try:
         wx = {r["date"]: dict(r) for r in conn.execute(
             "SELECT * FROM weather_daily WHERE date BETWEEN ? AND ?", (warm, end))}
@@ -119,13 +133,18 @@ def build_panel(conn, start: str, end: str) -> pd.DataFrame:
     df["pillar_readiness"] = [
         ed.get(d.strftime("%Y-%m-%d"), {}).get("readiness_score") for d in idx]
 
-    for c in ("hrv", "rhr", "sleep", "sleep_week_avg", "stress", "soreness",
+    for c in ("hrv", "rhr", "sleep", "sleep_week_cal", "stress", "soreness",
               "sleep_feel", "rpe_day", "feel_day", "dur_day", "intensity_day",
               "run_load", "n_sessions", "heat_idx", "humidity",
               "alcohol_units", "caffeine_mg", "stress_subj", "pillar_readiness"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
-    df["sleep_debt_week"] = df["sleep_week_avg"] - 8.0
 
+    # sleep_week_avg 重新定义为 **as-of t 可得**：优先用 trailing 7 天日均，
+    # 不足 3 天时回退到「已结束的自然周均值」。原实现把整周均值广播到周内
+    # 每一天，周三就能看到周四~周日 → 未来信息泄漏（docs/eval_protocol.md §1）。
+    trail7 = df["sleep"].rolling(7, min_periods=3).mean()
+    df["sleep_week_avg"] = trail7.where(trail7.notna(), df["sleep_week_cal"])
+    df["sleep_debt_week"] = df["sleep_week_avg"] - 8.0
     df["hrv_dev"] = _dev(df["hrv"], 14)
     df["rhr_dev"] = _dev(df["rhr"], 14)
 

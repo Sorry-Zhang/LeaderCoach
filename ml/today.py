@@ -13,7 +13,8 @@ WD = {"mon": "周一", "tue": "周二", "wed": "周三", "thu": "周四",
       "fri": "周五", "sat": "周六", "sun": "周日"}
 
 REST_GATES = {"G2", "G5"}
-EASY_GATES = {"G1", "G3", "G7", "G8", "G10"}
+# G11：主观强度残差偏高（默认 observe，只有 severity=enforce 时才真降级）
+EASY_GATES = {"G1", "G3", "G7", "G8", "G10", "G11"}
 DOWN_GATES = {"G4", "G9"}
 
 def _forecast_items(engine: dict) -> list:
@@ -31,7 +32,13 @@ def _forecast_items(engine: dict) -> list:
 
 
 def apply_gates(sessions: list[dict], gates: list[dict]) -> tuple[list[dict], list[str]]:
-    ids = {g["gate"] for g in gates}
+    """按训练预测项调整当天课表。
+
+    只有 `severity` 为 enforce（或缺省）的项才真正改计划；
+    `observe` / `info` 只提示不改（G11 默认就是 observe）。
+    """
+    ids = {g["gate"] for g in gates
+           if str(g.get("severity") or "enforce").lower() == "enforce"}
     actions = []
     out = []
     if ids & REST_GATES:
@@ -52,7 +59,7 @@ def apply_gates(sessions: list[dict], gates: list[dict]) -> tuple[list[dict], li
     return out, actions
 
 def _fmt_session(s: dict) -> dict:
-    return {
+    out = {
         "项目": s.get("sport_id"),
         "类型": s.get("slot"),
         "时长_min": s.get("planned_min"),
@@ -61,6 +68,11 @@ def _fmt_session(s: dict) -> dict:
         "结构": s.get("structure"),
         "说明": s.get("notes") or "",
     }
+    # 配速处方（H-010）：没有锚点时显示「未设锚点」，不编配速
+    if s.get("sport_id") == "run":
+        out["强度区"] = s.get("pace_zone")
+        out["处方"] = s.get("workout")
+    return out
 
 def today(conn, cfg, day: str) -> dict:
     prof = profile_run(conn)
@@ -85,6 +97,7 @@ def today(conn, cfg, day: str) -> dict:
         "调整": actions,
         "今日安排": [_fmt_session(s) for s in adjusted] or [{"说明": "休息日"}],
         "周预算_AU": plan["week"].get("week_budget_au"),
+        "配速锚点": plan["week"].get("pace_anchor"),
     }
 
 def main(argv=None):

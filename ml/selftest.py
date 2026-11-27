@@ -5,10 +5,12 @@ from datetime import date, timedelta
 
 import numpy as np
 
-from ml.baseline import build_models, fit_predict
-from ml.dataset import labels_from_subjective, make_windows, walk_forward_folds
-from ml.evaluate import multi_metrics, pillar_baseline
+from ml.baseline import build_models, features_2d
+from ml.dataset import labels_from_subjective, make_windows_t1
+from ml.evaluate import pillar_baseline
 from ml.features import FEATURES, build_panel
+from ml.protocol import (
+    HORIZON, WINDOW, assert_window_isolation, binary_metrics, expanding_date_folds)
 
 _SCHEMA = """
 CREATE TABLE daily_metrics(date TEXT PRIMARY KEY, sleep_hours REAL, sleep_deep_h REAL,
@@ -56,27 +58,33 @@ def main() -> None:
     conn, end = make_db()
     df = build_panel(conn, "2024-03-01", end)
     df["label"] = labels_from_subjective(df)
-    X, y, _ = make_windows(df, FEATURES, 14)
-    if len(X) < 30:
+    X, y, dates, _pos = make_windows_t1(df, FEATURES, WINDOW, HORIZON)
+    keep = y != 2
+    X, y, dates = X[keep], y[keep], [d for d, k in zip(dates, keep) if k]
+    if len(X) < 80:
         raise SystemExit(f"合成数据窗口太少：{len(X)}（检查特征是否被 NaN 吞掉）")
     counts = {int(k): int(v) for k, v in zip(*np.unique(y, return_counts=True))}
     print(f"panel_days={len(df)} windows={len(X)} label_counts={counts}")
 
+    folds = expanding_date_folds(dates)
+    assert_window_isolation(dates, folds, WINDOW)  # 协议硬断言
+    print("fold_bounds", [(len(tr), len(te)) for tr, te in folds])
+
     for name, model in build_models().items():
-        yt, yp, pp = [], [], []
-        for tr, te in walk_forward_folds(len(X), 5):
+        Xf = features_2d(X, "last")
+        yt, ps = [], []
+        for tr, te in folds:
             if len(np.unique(y[tr])) < 2:
                 continue
-            pred, proba = fit_predict(model, X, y, tr, te)
+            model.fit(Xf[tr], y[tr])
+            raw = model.predict_proba(Xf[te])
+            j = list(model.classes_).index(1) if 1 in model.classes_ else 0
+            ps.append(raw[:, j])
             yt.extend(y[te].tolist())
-            yp.extend(pred.tolist())
-            pp.append(proba)
-        if not pp:
+        if not ps:
             print(name, "跳过：所有折都只有单一类别")
             continue
-        m = multi_metrics(np.asarray(yt), np.asarray(yp), np.vstack(pp))
-        m.pop("confusion", None)
-        print(name, m)
+        print(name, binary_metrics(np.asarray(yt), np.concatenate(ps)))
     print("pillar_baseline", pillar_baseline(df))
     print("SELFTEST OK")
 

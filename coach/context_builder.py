@@ -74,6 +74,12 @@ def weekly_constraints() -> str:
 - 完成率口径：预测豁免后口径（撤课不入分母）。"""
 
 def build_system_prompt(cfg: dict, conn) -> str:
+    """把模板、档案、门禁与**锚点校准等级**合成系统提示词。
+
+    校准等级必须出现在提示词里：不写清楚「LTHR 是估计值」「VDOT 只是下界」，
+    模型就会把分区/配速当成已验算的个人参数，给出过硬的处方。
+    """
+    from core import calibration
     tpl = (Path(cfg["_root"]) / "coach" / "system_prompt.md.j2").read_text(encoding="utf-8")
     ap = athlete_profile(conn)
     cm = capability_matrix(conn)
@@ -85,4 +91,8 @@ def build_system_prompt(cfg: dict, conn) -> str:
             .replace("{{CAPABILITY_MATRIX_JSON}}", json.dumps(cm, ensure_ascii=False, indent=2))
             .replace("{{GATES_TABLE}}", forecast_table(cfg))
             .replace("{{INTERFERENCE_MATRIX}}", interference_matrix())
-            .replace("{{WEEKLY_CONSTRAINTS}}", weekly_constraints()))
+            .replace("{{WEEKLY_CONSTRAINTS}}", weekly_constraints())
+            + "\n\n# 17 锚点校准等级（每轮必读）\n"
+            + "以下两个锚点决定了所有心率区与训练配速。等级 T0/T1 时它们是**估计值**，\n"
+            + "不是实测值：可以给区间与方向，不可声称精确，不可据此下硬性结论。\n"
+            + calibration.render(conn, cfg, compact=True) + "\n")

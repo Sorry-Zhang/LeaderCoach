@@ -149,3 +149,69 @@ def _apply_reds(days: dict, t: dict) -> dict:
                 s["forbidden"] = list(set(s.get("forbidden") or []) | {"intensity", "hangboard"})
             s["notes"] = (s.get("notes") or "") + (" " + notes_forced if notes_forced not in (s.get("notes") or "") else "")
     return days
+
+
+def ensure_quality_sessions(week: dict, required: int, cfg: dict) -> dict:
+    """保证一周内有 `required` 次质量课（run）。
+
+    为什么需要：`T1_base` 只给 1 次（周二 `primary_quality`），唯一给 2 次的是
+    `T2_progress`，而它要过完成率/ACWR/无预测项三道门槛——实测 57% 的周次退回 T1，
+    于是「每周 2 次质量课」在结构上做不到。这是"抬速度上限不足"的直接机制
+    （`docs/hypotheses.md` H-011）。
+
+    做法：从 `T2_progress` 取 `primary_quality_2` 的定义，把周六的 `primary_easy`
+    **升级**为质量课（课数守恒，不加课）。若已经有 `required` 次则不动。
+    `required <= 1` 时直接返回。
+    """
+    if not required or required <= 1:
+        return week
+    quality_slots = ("primary_quality", "primary_quality_2")
+    have = sum(1 for d in week["days"].values() for s in d["sessions"]
+               if s.get("slot") in quality_slots and s.get("sport_id") == "run")
+    if have >= required:
+        return week
+
+    t2 = load_templates(cfg).get("T2_progress") or {}
+    donor = None
+    for d in (t2.get("days") or {}).values():
+        for s in d.get("sessions") or []:
+            if s.get("slot") == "primary_quality_2" and s.get("sport_id") == "run":
+                donor = s
+                break
+        if donor:
+            break
+    if donor is None:
+        return week
+
+    days = {k: {**v, "sessions": [dict(s) for s in v.get("sessions") or []]}
+            for k, v in week["days"].items()}
+    # 优先把「非长跑、非力量」的轻松跑升级，避免动 long run
+    for day in ("sat", "wed", "fri", "thu", "mon"):
+        if have >= required:
+            break
+        d = days.get(day)
+        if not d:
+            continue
+        for s in d["sessions"]:
+            if (s.get("sport_id") == "run" and s.get("slot") == "primary_easy"
+                    and not s.get("optional")):
+                s.update({
+                    "slot": "primary_quality_2",
+                    "planned_rpe": donor.get("planned_rpe", 7),
+                    "structure": donor.get("structure", "temporary_stimulus"),
+                    "pace_zone": donor.get("pace_zone", "R"),
+                    "pct": donor.get("pct", s.get("pct", 5.0)),
+                    "optional": donor.get("optional", False),
+                    "notes": (s.get("notes") or "")
+                             + " 升级为第 2 次质量课（课数守恒；见 H-011）",
+                })
+                # AU 用 sRPE（RPE×时长）而不是预算百分比：整库一致口径是
+                # `engine.srpe_au = rpe * duration_min`。按 pct 算会得到 95 AU，
+                # 而「45 min @ RPE 7」实际是 315 AU —— 同一张表里两个口径并存会误导。
+                rpe = s.get("planned_rpe") or 0
+                mins = s.get("planned_min") or 0
+                if rpe and mins:
+                    s["planned_au"] = _round5(rpe * mins)
+                have += 1
+                break
+    return {**week, "days": days, "quality_count": have}

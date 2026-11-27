@@ -8,7 +8,8 @@ from core import db as dbmod
 from core.adapt import adapt_week
 from core.config import load_config
 from core.daily import compute_engine_daily
-from core.templates import budget_formula, build_week, select_template
+from core.templates import (budget_formula, build_week, ensure_quality_sessions,
+                              select_template)
 from ml.anchor_profile import run as profile_run
 
 def _flags(conn, day: str) -> dict:
@@ -54,7 +55,24 @@ def build_plan(conn, cfg, day: str, focus: str | None = None) -> dict:
     sel = select_template(state, cfg)
     budget = budget_formula(ed["ctl"], 1.0)
     week = build_week(sel["template_id"], budget, cfg, t4_level=sel.get("t4_level"))
+    # **顺序很重要**：先补足质量课，再适配。
+    # 反过来的话，adapt_week 会看到「两次轻松跑」而把其中一次换成骑行
+    # （次要项目补位），随后 ensure_quality 又把周六的轻松跑升成质量课，
+    # 结果是一周里真正的 run 轻松跑变成 0 次 —— 而 easy 跑量恰恰是最缺的那块。
+    try:
+        week = ensure_quality_sessions(week, int(cfg["templates"].get("quality_per_week", 1)), cfg)
+    except Exception:  # noqa: BLE001
+        pass
     week = adapt_week(week, sport_hist, focus=focus, week_index=0)
+    # 补上配速处方：没有锚点时 annotate_plan 会显式标注「未设锚点」，
+    # 而不是编一个配速出来（见 docs/hypotheses.md H-010）
+    try:
+        from core import paces as pacesmod
+        pp = pacesmod.plan_paces(conn)
+        week["days"] = pacesmod.annotate_plan(week["days"], pp)
+        week["pace_anchor"] = (pp or {}).get("_info")
+    except Exception:  # noqa: BLE001
+        week["pace_anchor"] = None
     return {"day": day, "engine": ed, "state": state, "selection": sel,
             "budget": budget, "week": week, "sport_hist": sport_hist}
 
@@ -115,9 +133,13 @@ def audit(plan: dict, diagnosis: dict) -> dict:
                 + (f"历史有但计划未含：{not_planned}。" if not_planned else ""),
     })
 
-    gates = _forecast_items(plan["engine"])
+    # 只有 enforce 级预测项才算「命中」；observe/info（如 G11 观察项）不阻塞计划
+    gates_all = _forecast_items(plan["engine"])
+    gates = [g for g in gates_all
+             if str(g.get("severity") or "enforce").lower() == "enforce"]
     checks.append({"check": "预测项未命中", "value": len(gates), "pass": not gates,
-                   "gates": gates})
+                   "gates": gates,
+                   "observed": [g for g in gates_all if g not in gates]})
 
     failed = [c["check"] for c in checks if not c["pass"]]
     return {

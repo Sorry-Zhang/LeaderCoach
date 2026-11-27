@@ -14,8 +14,10 @@ from sklearn.preprocessing import StandardScaler
 
 from core import db as dbmod
 from core.config import load_config
-from ml.dataset import walk_forward_folds
 from ml.features import build_panel
+from ml.protocol import (
+    MIN_TRAIN, PROTOCOL_VERSION, assert_window_isolation, expanding_date_folds,
+    fold_bounds)
 
 STATE = ["hrv_dev", "rhr_dev", "sleep_week_avg", "tsb", "acwr",
          "hrv_dev_m7", "hrv_dev_s7"]
@@ -49,7 +51,7 @@ def _counterfactual(df, model, cols, loads=(0, 200, 400, 600)) -> list:
         out.append({"load_au": L, "pred_next_hrv_dev_pct": round(pred, 2)})
     return out
 
-def run(start: str, end: str, folds: int = 5) -> dict:
+def run(start: str, end: str, folds: int = None) -> dict:
     import warnings
     warnings.filterwarnings("ignore", message="Skipping features without any observed values")
     conn = dbmod.get_conn(load_config())
@@ -67,15 +69,21 @@ def run(start: str, end: str, folds: int = 5) -> dict:
     y = df[TARGET].shift(-1).to_numpy(dtype=float)
     valid = np.isfinite(y)
     X, y = X[valid], y[valid]
-    if len(X) < 30:
-        return {"error": f"可用转移样本仅 {len(X)}，至少 30", "n": int(len(X))}
+    dates = [d.strftime("%Y-%m-%d") for d in df.index[valid]]
+    if len(X) < MIN_TRAIN + 20:
+        return {"error": f"可用转移样本仅 {len(X)}，至少 {MIN_TRAIN + 20}",
+                "n": int(len(X))}
 
-    report = {"n_samples": int(len(X)), "target": "next-day " + TARGET,
+    splits = expanding_date_folds(dates)
+    report = {"protocol_version": PROTOCOL_VERSION, "n_samples": int(len(X)),
+              "target": "next-day " + TARGET,
               "state": STATE, "confounder": CONFOUNDER, "action": ACTION,
+              "folds": fold_bounds(dates, splits),
+              "check_window_isolation": assert_window_isolation(dates, splits, 1),
               "models": {}}
     for name, model in build_models().items():
         yt, yp = [], []
-        for tr, te in walk_forward_folds(len(X), folds):
+        for tr, te in splits:
             model.fit(X[tr], y[tr])
             yp.extend(model.predict(X[te]).tolist())
             yt.extend(y[te].tolist())

@@ -28,8 +28,13 @@ def predict(conn, day: str, artifact: Path = ARTIFACT) -> dict:
     with open(artifact, "rb") as f:
         art = pickle.load(f)
     model, feats, window, mode = art["model"], art["features"], art["window"], art["mode"]
+    horizon = int(art.get("horizon", 1))
+    label_task = art.get("label_task", "3class")
+    classes = [int(c) for c in model.classes_]
 
-    start = (pd.Timestamp(day) - pd.Timedelta(days=window + 60)).strftime("%Y-%m-%d")
+    # 训练时标签在 t+horizon，推理日 t 的窗口终点应是 day-horizon
+    anchor = pd.Timestamp(day) - pd.Timedelta(days=horizon)
+    start = (anchor - pd.Timedelta(days=window + 60)).strftime("%Y-%m-%d")
     df = build_panel(conn, start, day)
     fv = df[feats].to_numpy(dtype=float)
     if len(fv) < window:
@@ -38,17 +43,20 @@ def predict(conn, day: str, artifact: Path = ARTIFACT) -> dict:
     x = fv[-1] if mode == "last" else fv[-window:].reshape(1, -1)
     raw = model.predict_proba(np.asarray(x).reshape(1, -1))[0]
     proba = np.zeros(3)
-    for j, c in enumerate(model.classes_):
+    for j, c in enumerate(classes):
         proba[int(c)] = raw[j]
     state = int(np.argmax(proba))
+    if label_task == "binary_fatigue_t+1":
+        state = 1 if proba[1] >= 0.5 else 0
 
     row = {
         "date": day,
         "state": LABEL_NAMES[state],
         "p_fatigue": float(proba[1]),
         "p_adaptation": float(proba[0]),
-        "p_overtraining": float(proba[2]),
+        "p_overtraining": (float(proba[2]) if 2 in classes else None),
         "model_version": "gbm-" + str(art.get("feature_version", "?")),
+        "label_task": label_task,
         "feature_version": art.get("feature_version"),
         "features": json.dumps(
             dict(zip(feats, [_clean(v) for v in fv[-1]])), ensure_ascii=False),

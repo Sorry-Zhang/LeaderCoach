@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 _SPORT_MAP = {
@@ -417,6 +418,16 @@ def rebuild_splits(cfg, files, conn=None, infos: dict | None = None) -> int:
                 except Exception:  # noqa: BLE001
                     pass
                 altmod.write_activity(conn, act["id"], info["alt_stats"], indoor=indoor)
+            # 区内时间占比：按当前心率口径（默认乳酸阈）用刚写入的公里分段重算。
+            # 没有它，强度域就还是设备下发的 %HRmax 口径，分区改了也没生效。
+            try:
+                from core import hr_zones
+                hr_zones.ensure_columns(conn)
+                hz = hr_zones.bounds(conn)
+                hr_zones.recompute_activity(conn, act["id"], hz["edges"], hz["model"])
+            except Exception as e:  # noqa: BLE001
+                print(f"[warn] 心率分区重算失败（{act['id']}）：{type(e).__name__}: {e}",
+                      file=sys.stderr)
             n += len(detail_rows)
             # 分批提交：一次处理几百个 FIT 会占着写锁上百秒，期间 get_sync_status /
             # get_daily_brief 等“只读”接口一旦要写 engine_daily 就报 database is locked。

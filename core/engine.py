@@ -85,6 +85,13 @@ def compute_activity_load(
     }
 
 def intensity_domain(rpe=None, hr_zones_pct=None, au_per_h=None) -> str | None:
+    """强度域。
+
+    `hr_zones_pct` 是各区时间占比（b1..b5）。判定顺序：有分区占比就用占比，
+    否则用 RPE，再否则用 AU/h。
+    跑步的占比由 `core/hr_zones.recompute_activity` 按当前口径（默认乳酸阈，
+    95% LTHR 以上计入 high）从公里分段重算，不再直接采信设备下发的 %HRmax 占比。
+    """
     if isinstance(hr_zones_pct, dict) and hr_zones_pct:
         high = hr_zones_pct.get("b4", 0) + hr_zones_pct.get("b5", 0)
         if high >= 0.20:
@@ -205,8 +212,14 @@ def _clamp(v, lo, hi):
 def evaluate_training_forecast(ctx: dict, cfg: dict) -> list[dict]:
     """当天训练预测：命中哪些情况、各自建议怎么调整。
 
-    返回值仍用稳定的编号（G1…G10，历史沿用），`gate` 字段保留作兼容键名，
+    返回值仍用稳定的编号（G1…G11，历史沿用），`gate` 字段保留作兼容键名，
     对用户展示时称「预测项」。
+
+    `severity` 字段的语义（新增，向后兼容：缺省视为 enforce）：
+      - "enforce"  → 计划校验时真正降级/拦截
+      - "observe"  → 只提示，不改计划
+      - "info"     → 纯信息（例如主观强度偏低＝可能变强了）
+    `ml/today.apply_gates` 只对 enforce 项生效。
     """
     f = cfg["fitness"]
     g = cfg["training_forecast"]
@@ -277,6 +290,46 @@ def evaluate_training_forecast(ctx: dict, cfg: dict) -> list[dict]:
     cramps = ctx.get("cramps_today")
     if cramps is not None and cramps >= 7:
         items.append({"gate": "G10", "action": "当日安排轻松课（痛经 ≥7/10）"})
+
+    # G11：主观强度残差异常（核心逻辑在 core.rpe_residual，这里只做决策映射）
+    # 残差 = 实际 RPE − f(负荷)。它与负荷按构造正交，所以测的是「比预期累多少」，
+    # 而不是「有多累」——这正是状态信号。默认 observe（只提示不拦截），
+    # 因为它的阈值还没在真实数据上校准过。
+    rp = ctx.get("rpe_residual") or {}
+    quality = str(rp.get("quality") or "ok")
+    if rp.get("available") and rp.get("level") in ("high", "low"):
+        # 质量不足时（标签端点太多 / 换了海拔）**永不 enforce**，只提示
+        mode = "observe" if quality != "ok" else str(rp.get("mode") or "observe").lower()
+        caveat = {"low": "（注意：最近的课多为 RPE=1/10 端点答案，残差可信度低）",
+                  "alt_shift": "（注意：最近在低/高海拔训练，%HRR→RPE 的映射会平移）",
+                  }.get(quality, "")
+        if rp["level"] == "high":
+            items.append({
+                "gate": "G11",
+                "action": (rp.get("text") or "主观强度异常偏高") + caveat,
+                "severity": "enforce" if mode == "enforce" else "observe",
+                "mode": mode,
+                "detail": {"mean_resid": rp.get("mean_resid"),
+                           "n_sessions": rp.get("n_sessions"),
+                           "threshold": rp.get("threshold_high"),
+                           "quality": quality,
+                           "alt_shift": rp.get("alt_shift")},
+                "options": ["改为轻松课", "维持原计划", "查看最近几场"],
+                "user_choice_required": mode != "enforce",
+            })
+        else:
+            # 偏低通常是好消息（体能提升/状态好），只作信息项，永不降级
+            items.append({
+                "gate": "G11",
+                "action": (rp.get("text") or "主观强度异常偏低（可能是体能提升）") + caveat,
+                "severity": "info",
+                "mode": mode,
+                "detail": {"mean_resid": rp.get("mean_resid"),
+                           "n_sessions": rp.get("n_sessions"),
+                           "threshold": rp.get("threshold_low"),
+                           "quality": quality,
+                           "alt_shift": rp.get("alt_shift")},
+            })
 
     return items
 

@@ -67,6 +67,16 @@ DEFAULTS: dict = {
         "r1_daily_cap_ratio": 1.3,
     },
     "acwr": {"green": [0.8, 1.3], "freeze_threshold": 1.5},
+    # 心率五区口径。lthr（乳酸阈心率）= Friel 跑步五区，是默认；
+    # hrmax 是旧口径，只为对比保留。改口径后运行 `python main.py zones --apply`
+    # 会按新边界重算历史活动的区内占比与强度域。
+    "hr_zones": {
+        "model": "lthr",
+        "lthr_lower": [0.65, 0.85, 0.90, 0.95, 1.00],
+        "hrmax_lower": [0.50, 0.60, 0.70, 0.80, 0.90],
+        "lthr_from_hrmax": 0.89,   # 无分段数据时的兜底比例（会在输出里标为估计）
+        "estimate_top_n": 3,       # 估计 LTHR 时取最高的 N 个 20 min 窗口
+    },
     "readiness": {
         "weights": {"hrv": 0.25, "tsb": 0.25, "sleep": 0.20, "rhr": 0.15, "subjective": 0.15}
     },
@@ -100,6 +110,15 @@ DEFAULTS: dict = {
         "rhr_persist_days": 2,
         "sleep_hours_floor": 5,
         "readiness_easy_floor": 40,
+        # G11 主观强度残差（详见 core/rpe_residual.py）
+        "rpe_residual_enabled": True,
+        "rpe_residual_n_min": 40,
+        "rpe_residual_window": 3,
+        # 端点（1/10）是类别不是区间端点，拟合时排除；阈值按剔除后端口的分布定
+        "rpe_residual_exclude_ends": True,
+        "rpe_residual_high": 1.5,
+        "rpe_residual_low": -1.5,
+        "rpe_residual_mode": "observe",
     },
     "cycle": {"enabled": True, "amenorrhea_days": 45, "cycle_anomaly_days": 7},
     "reds": {
@@ -127,6 +146,8 @@ DEFAULTS: dict = {
         "taper_window_days": [7, 10],
         "completion_t2_threshold": 0.90,
         "completion_t1_threshold": 0.75,
+        # 每周质量课次数下限：T1_base 只给 1 次，而「抬速度上限」需要 ≥2（见 H-011）
+        "quality_per_week": 2,
         "slot_au_band_pct": 15,
         "slot_rpe_band": 1,
         "t4_soft_budget": [0.70, 0.80],

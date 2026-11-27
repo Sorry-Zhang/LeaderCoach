@@ -51,16 +51,23 @@ def adapt_week(week: dict, hist: dict, focus: str | None = None,
         d["sessions"] = kept
 
     if cls.get("other") == "secondary":
+        # 只在**还剩至少一次**主项轻松跑时才替换。
+        # 否则会出现「为了次要项目补位，把唯一的轻松跑换成骑行」——
+        # 对一个以半马为目标的跑者来说，easy 跑量恰恰是最缺的那一块
+        # （实测 <0.65 %HRR 只占 11%，见 docs/hypotheses.md H-009）。
+        easy_runs = [s for d in week["days"].values() for s in d["sessions"]
+                     if s.get("slot") == "primary_easy" and s.get("sport_id") == CORE_SPORT]
         replaced = False
-        for d in week["days"].values():
-            for s in d["sessions"]:
-                if (not replaced and s.get("slot") == "primary_easy"
-                        and s.get("sport_id") == CORE_SPORT):
-                    s["sport_id"] = "other"
-                    s["pattern"] = "lower_cardio"
-                    s["notes"] = (s.get("notes") or "") + " 次要项目补位：轻松跑→骑行"
-                    notes.append("轻松跑→骑行（次要项目补位）")
-                    replaced = True
+        if len(easy_runs) >= 2:
+            for d in week["days"].values():
+                for s in d["sessions"]:
+                    if (not replaced and s.get("slot") == "primary_easy"
+                            and s.get("sport_id") == CORE_SPORT):
+                        s["sport_id"] = "other"
+                        s["pattern"] = "lower_cardio"
+                        s["notes"] = (s.get("notes") or "") + " 次要项目补位：轻松跑→骑行"
+                        notes.append("轻松跑→骑行（次要项目补位）")
+                        replaced = True
 
     if focus == "endurance":
         budget = week.get("week_budget_au") or 0

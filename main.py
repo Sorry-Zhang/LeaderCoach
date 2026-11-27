@@ -248,6 +248,7 @@ def cmd_verify(cfg, args):
     print(json.dumps(r, ensure_ascii=False, indent=2))
 
 def cmd_profile(cfg, args):
+    from core import hr_zones
     conn = dbmod.get_conn(cfg)
     try:
         if args.interactive:
@@ -257,10 +258,11 @@ def cmd_profile(cfg, args):
             hr_rest = _int(input("静息心率 hr_rest（无则回车）：")) or 0
             sleep = _float(input("睡眠需求小时数（默认 7.5）：")) or 7.5
             contra = input("避孕方式 none/hormonal/hormonal_continuous/nonhormonal（默认 none）：").strip() or "none"
-            zones = input("心率区间 JSON（默认留空用公式近似）：").strip()
+            lthr = _int(input("乳酸阈心率 LTHR（30 min TT 后 20 min 均心率；无则回车，按历史估计）：")) or 0
+            model = input("分区口径 lthr/hrmax（默认 lthr）：").strip() or "lthr"
         else:
-            sex, hr_max, hr_rest, sleep, contra, zones = "female", 0, 0, 7.5, "none", ""
-        hr_zones = zones or _default_zones(hr_max if hr_max else 190)
+            sex, hr_max, hr_rest, sleep, contra, lthr, model = (
+                "female", 0, 0, 7.5, "none", 0, "lthr")
         conn.execute(
             "INSERT INTO athlete_profile(id, sex, hr_max, hr_max_source, hr_rest, hr_rest_source, "
             "sleep_need_h, hr_zones, contraception, updated_at) VALUES(1,?,?,?,?,?,?,?,?,?) "
@@ -269,15 +271,68 @@ def cmd_profile(cfg, args):
             "hr_rest_source=excluded.hr_rest_source, sleep_need_h=excluded.sleep_need_h, "
             "hr_zones=excluded.hr_zones, contraception=excluded.contraception, updated_at=excluded.updated_at",
             (sex, hr_max or None, "field_test" if hr_max else None,
-             hr_rest or None, "field_test" if hr_rest else None, sleep, hr_zones, contra, _now()))
+             hr_rest or None, "field_test" if hr_rest else None, sleep,
+             json.dumps({"b1_low": 90, "b2_low": 110, "b3_low": 130,
+                         "b4_low": 150, "b5_low": 165}), contra, _now()))
         conn.commit()
+        # 分区单独由 hr_zones 统一算（口径、锚点、来源都记在档案里）
+        res = hr_zones.apply(conn, cfg, lthr=lthr or None, model=model,
+                             source="field_test" if lthr else None)
         print("档案已保存")
+        print(f"心率五区：{res['model']} 口径，锚点 {res['anchor']} bpm"
+              f"（来源 `{res['lthr_source'] or '-'}`）" +
+              ("；⚠ 锚点是估计值，建议做一次 30 min TT" if res["provisional"] else ""))
     finally:
         conn.close()
 
-def _default_zones(hr_max: int) -> str:
-    z = [round(hr_max * p) for p in (0.50, 0.60, 0.70, 0.80, 0.90)]
-    return json.dumps({"b1_low": z[0], "b2_low": z[1], "b3_low": z[2], "b4_low": z[3], "b5_low": z[4]})
+
+def cmd_zones(cfg, args):
+    """查看/切换心率五区口径，并按新边界重算历史活动的强度分布。"""
+    from core import hr_zones, calibration
+    conn = dbmod.get_conn(cfg)
+    try:
+        hr_zones.ensure_columns(conn)
+        if args.estimate:
+            est = hr_zones.estimate_lthr(conn, hr_max=hr_zones.profile(conn).get("hr_max"), cfg=cfg)
+            print(json.dumps(est, ensure_ascii=False, indent=2))
+            return
+        if not args.apply:
+            print(hr_zones.render(conn, cfg))
+            print()
+            print("锚点校准状态：")
+            print(calibration.render(conn, cfg))
+            if args.lthr or args.model:
+                print("\n（未加 --apply：以上仍是当前档案。加 --apply 才会写库并重算历史）")
+            return
+        res = hr_zones.apply(conn, cfg, lthr=args.lthr, model=args.model,
+                             source=args.source, recompute=not args.no_backfill)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        print()
+        print(hr_zones.render(conn, cfg))
+    finally:
+        conn.close()
+
+
+def cmd_anchors(cfg, args):
+    """两个锚点（LTHR / VDOT）的校准等级与重算。"""
+    from core import calibration, paces
+    conn = dbmod.get_conn(cfg)
+    try:
+        if args.reanchor:
+            res = paces.reanchor(conn, save=not args.dry_run)
+            if not res.get("available"):
+                print(f"无法重算：{res.get('reason')}")
+                return
+            print(f"合成 VDOT：{res['vdot_point']}（区间 {res['vdot_lo']}–{res['vdot_hi']}）"
+                  + ("  证据冲突" if res.get("conflict") else ""))
+            if not args.dry_run:
+                print(f"已写入 meta['pace_anchor']（等级 T{res['tier']}）")
+        if args.show_paces:
+            paces._show(conn)
+            return
+        print(calibration.render(conn, cfg))
+    finally:
+        conn.close()
 
 def _int(s):
     try:
@@ -377,6 +432,20 @@ def main(argv=None):
     pp.add_argument("action", nargs="?", default="init", help="init / update（可省略）")
     pp.add_argument("--interactive", action="store_true")
 
+    zp = sub.add_parser("zones", help="查看/切换心率五区（默认乳酸阈口径）")
+    zp.add_argument("--model", choices=["lthr", "hrmax"], help="切换口径")
+    zp.add_argument("--lthr", type=int, help="实测乳酸阈心率 bpm")
+    zp.add_argument("--set-lthr", type=int, dest="lthr", help="同 --lthr（可读性别名）")
+    zp.add_argument("--source", help="锚点来源，如 field_test:30min_tt")
+    zp.add_argument("--apply", action="store_true", help="写库并按新边界重算历史")
+    zp.add_argument("--no-backfill", action="store_true", help="只改档案，不重算历史活动")
+    zp.add_argument("--estimate", action="store_true", help="打印 LTHR 估计明细")
+
+    ap = sub.add_parser("anchors", help="锚点校准等级（LTHR / VDOT）与重算")
+    ap.add_argument("--reanchor", action="store_true", help="重算 VDOT 锚点（稳态反解 + 最好成绩下界）")
+    ap.add_argument("--dry-run", action="store_true", help="配合 --reanchor：只打印不写库")
+    ap.add_argument("--show-paces", action="store_true", help="打印当前配速表")
+
     sub.add_parser("prompt", help="打印编译后的教练系统提示词")
 
     np = sub.add_parser("notify", help="测试通知")
@@ -416,6 +485,7 @@ def main(argv=None):
     dispatch = {
         "init": cmd_init, "sync": cmd_sync, "serve": cmd_serve, "task": cmd_task,
         "backup": cmd_backup, "verify": cmd_verify, "profile": cmd_profile,
+        "zones": cmd_zones, "anchors": cmd_anchors,
         "prompt": cmd_prompt, "notify": cmd_notify, "tool": cmd_tool,
         "health": cmd_health, "subjective": cmd_subjective, "labels": cmd_labels,
         "today": cmd_today,

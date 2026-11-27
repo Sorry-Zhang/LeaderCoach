@@ -33,6 +33,9 @@ def get_conn(cfg: dict) -> sqlite3.Connection:
         # v1.8 扩展表（只建新表，不改 v1.7 DDL）
         from . import store_ext
         store_ext.ensure(conn)
+        # 心率五区改为乳酸阈口径：只追加列（lthr / hr_zones_model 等）
+        from . import hr_zones
+        hr_zones.ensure_columns(conn)
     except sqlite3.OperationalError as e:
         if "locked" not in str(e).lower():
             raise
