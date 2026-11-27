@@ -8,6 +8,12 @@ database; deterministic code computes load, recovery and today's training foreca
 the engine returns today's session. The LLM only performs adjustment and explanation —
 it does not take part in runtime computation.
 
+**Positioning: built for professional athletes and their coaching staff.** It does not answer
+"should I run today"; it answers three auditable questions — what is today's load (AU,
+recomputable), which metabolic threshold does this intensity correspond to (LTHR/LT2 anchor),
+and under what conditions does this prescription fail (evidence tier and interval).
+Consumer-grade usability is explicitly out of scope.
+
 > Terminology: **training forecast** (`training_forecast`, items G1-G10) is the set of
 > situations that may call for a change today, not a safety review; **logging** covers daily
 > subjective state and how consistently it is recorded; **training plan** replaces the earlier
@@ -18,6 +24,43 @@ it does not take part in runtime computation.
 
 > Single-subject real data. The x-axis is a relative day index and the y-axis is
 > normalized; dates and absolute values are hidden.
+
+## Cross-check against Sigma (2026-11-28)
+
+Sigma is the most complete model in this class (VDOT, five zones, load levels, recovery hours),
+and it does show conclusions to the user. The difference is not feature count but whether a
+conclusion can be **recomputed**.
+
+**Zones are anchored on lactate threshold, not on max HR.**
+
+![HR zones anchored on LTHR](assets/vs_sigma/01_hr_zone_anchoring.png)
+
+%HRmax assumes every athlete's threshold sits at the same fraction; LT2 actually spans
+80–98% HRmax across runners, i.e. ~35 bpm. Sigma exposes three zone models but defaults to
+%max HR and does not appear to feed zones into prescriptions; LeaderCoach defaults to %LTHR
+and feeds the zone shares into `intensity_domain` and template validation.
+
+**Changing the anchor makes the intensity structure interpretable.**
+
+![Intensity structure before/after](assets/vs_sigma/02_intensity_structure.png)
+
+Same 306 runs / 175 h: time above threshold drops from 56% to 14.4%.
+
+**Load is reported as a number, not a verdict.**
+
+![Load: recomputable numbers](assets/vs_sigma/04_load_quantified.png)
+
+Same sessions: the vendor metric gives 386 vs 373 (indistinguishable) and cannot explain
+Sigma's "moderate vs high"; Banister TRIMP 183 vs 246 can. We can recompute their qualitative
+verdict into numbers — not the other way round. The pace anchor is likewise an interval,
+VDOT **55.0 (51.0–58.6)**, not a single point.
+
+Auditability table: [`assets/vs_sigma/05_auditability.png`](assets/vs_sigma/05_auditability.png).
+
+Honest limits: LTHR 181 is still a T1 historical estimate (no 30-min TT), our VDOT has an
+explicit evidence conflict, our ML forecast has R²<0, and consumer usability is Sigma's win.
+
+Reproduce: `python -m scripts.make_sigma_comparison --split` (requires a local database).
 
 ## How the data capability evolved
 
