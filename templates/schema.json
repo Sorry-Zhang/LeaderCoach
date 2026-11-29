@@ -7,7 +7,7 @@
       "slot": {"type": "string", "description": "角色_课型，只认角色不认项目名"},
       "sport_id": {"type": "string"},
       "pattern": {"type": "string", "description": "干扰矩阵肌群映射"},
-      "pct": {"type": "number", "description": "占周预算百分比"},
+      "pct": {"type": "number", "description": "作者意图的周预算占比；自 engine 1.5 起不再直接折算 AU（AU = RPE × 分钟，周预算只作为上限）"},
       "planned_rpe": {"type": "integer", "minimum": 1, "maximum": 10},
       "planned_min": {"type": "number"},
       "venue_need": {"type": ["string", "null"]},

@@ -8,7 +8,7 @@ from pathlib import Path
 from .config import resolve
 
 SCHEMA_VERSION = "1.8"
-ENGINE_VERSION = "1.3"
+ENGINE_VERSION = "1.8"
 PARAM_VERSION = "p2026-10"
 
 def _now_iso() -> str:
@@ -36,6 +36,8 @@ def get_conn(cfg: dict) -> sqlite3.Connection:
         # 心率五区改为乳酸阈口径：只追加列（lthr / hr_zones_model 等）
         from . import hr_zones
         hr_zones.ensure_columns(conn)
+        # 冷启动门控的旧库回填（见 core/onboarding.py）
+        _migrate_onboarding_legacy(conn)
     except sqlite3.OperationalError as e:
         if "locked" not in str(e).lower():
             raise
@@ -46,8 +48,32 @@ def get_conn(cfg: dict) -> sqlite3.Connection:
     return conn
 
 
-# ── v1.15：数据源隔离 ──────────────────────────────────────
+# ── 冷启动：旧库回填 ──────────────────────────────────────
 
+def _migrate_onboarding_legacy(conn) -> None:
+    """已有训练历史的库 = 用户已经在用这些项目训练，视为运动组合已确认。
+
+    没有这一步，新门控（要求 `sport_registry_declared`）会锁死开发库与所有已部署实例。
+    新装的空库 activities 为 0，不受影响，仍必须在对话里声明运动组合。
+    幂等；表不存在（init 之前）时静默跳过。
+    """
+    try:
+        flag = conn.execute(
+            "SELECT value FROM meta WHERE key='sport_registry_declared'").fetchone()
+        if flag is not None:
+            return
+        n = conn.execute("SELECT COUNT(*) FROM activities").fetchone()[0]
+        if not n:
+            return
+        conn.execute(
+            "INSERT INTO meta(key,value) VALUES('sport_registry_declared','1') "
+            "ON CONFLICT(key) DO NOTHING")
+        conn.commit()
+    except sqlite3.OperationalError:
+        return
+
+
+# ── v1.15：数据源隔离 ──────────────────────────────────────
 # 每张表需要带 source 维度；PK 改成 (source, ...) 只能靠重建表。
 # sleep_series 不在其中：它是 Garmin SDK 直读的分钟级序列，COROS 官方接口
 # 只给睡眠阶段百分比、没有分钟序列，它只可能有一个生产者。
@@ -214,7 +240,9 @@ def _split_statements(script: str) -> list[str]:
     script = script.replace("\r\n", "\n")
     out = []
     for chunk in script.split(";\n"):
-        s = chunk.strip()
+        # 去掉块尾已有的 ";"：文件末尾没有换行时整份脚本会成为一个块，
+        # 再补一个 ";" 就成了 ";;" → sqlite3「一次只能执行一条语句」
+        s = chunk.strip().rstrip(";").strip()
         if s:
             out.append(s + ";")
     return out
@@ -242,6 +270,9 @@ def init_db(cfg: dict) -> str:
             ("param_version", PARAM_VERSION),
             ("red_s_state", "inactive"),
             ("obs_state", "inactive"),
+            # 新库明确「运动组合未声明」：db/seed.sql 只有中性骨架。
+            # 老库没有这个键，由 _migrate_onboarding_legacy 按已有活动回填。
+            ("sport_registry_declared", "0"),
         ]:
             conn.execute(
                 "INSERT INTO meta(key,value) VALUES(?,?) "

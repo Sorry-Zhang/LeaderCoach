@@ -170,12 +170,17 @@ def subjective_score(soreness, sleep_feel) -> float | None:
     return max(0.0, min(100.0, score))
 
 def compute_readiness(hrv_dev, tsb, sleep_hours, rhr_dev, soreness, sleep_feel, weights,
-                      sleep_score=None) -> dict:
-    """五支柱加权。sleep_score 非空时用它替代「睡了几小时」的绝对插值。"""
+                      sleep_score=None, tsb_valid=True, min_pillars=2) -> dict:
+    """多支柱加权。sleep_score 非空时用它替代「睡了几小时」的绝对插值。
+
+    `tsb_valid=False` 表示 TSB 没有基线（CTL/ATL 全 0 或 warmup），此时不能拿
+    TSB=0 当「负荷平衡」的证据——它会单独构成一个 75 分的支柱。
+    `min_pillars` 之下返回 score=None：准备度是体检结论，不是单人指标的别名。
+    """
     pillars = {}
-    raw = {
-        "hrv": hrv_dev, "tsb": tsb, "rhr": rhr_dev,
-    }
+    raw = {"hrv": hrv_dev, "rhr": rhr_dev}
+    if tsb_valid:
+        raw["tsb"] = tsb
     for kind, val in raw.items():
         sc = pillar_score(kind, val)
         if sc is not None:
@@ -196,7 +201,13 @@ def compute_readiness(hrv_dev, tsb, sleep_hours, rhr_dev, soreness, sleep_feel, 
         pillars["subjective"] = {"value": None, "weight": weights["subjective"], "score": round(sub)}
 
     if not pillars:
-        return {"score": None, "confidence": "low", "pillars": pillars}
+        return {"score": None, "confidence": "low", "pillars": pillars,
+                "insufficient": True, "reason": "无任何可用支柱"}
+
+    if len(pillars) < max(1, int(min_pillars)):
+        return {"score": None, "confidence": "low", "pillars": pillars,
+                "insufficient": True,
+                "reason": f"仅有 {len(pillars)} 个支柱（需 ≥{int(min_pillars)}）"}
 
     total_w = sum(p["weight"] for p in pillars.values())
     score = sum(p["score"] * p["weight"] for p in pillars.values()) / total_w
@@ -423,6 +434,15 @@ def interference_conflicts(sessions: list[dict], cut_mode: bool = False) -> list
                               "message": f"同日双课 RPE 之和 {rpe_sum} ≥ 15 → 次日不排质量课"})
     return conflicts
 
+def _hhmm_min(v) -> int:
+    """"HH:MM" → 分钟数。无法解析时返回 0（可用时段不可读时宁可不报错）。"""
+    try:
+        h, m = str(v).split(":")[:2]
+        return int(h) * 60 + int(m)
+    except (ValueError, AttributeError):
+        return 0
+
+
 def validate_week_plan(week: dict, ctx: dict, cfg: dict) -> list[dict]:
     results = []
     sessions_all = []
@@ -456,10 +476,18 @@ def validate_week_plan(week: dict, ctx: dict, cfg: dict) -> list[dict]:
         weekly_au += day_au
 
         chronic = ctx.get("chronic_load")
-        if chronic and day_au > chronic * cfg["fitness"]["r1_daily_cap_ratio"]:
+        budget_au = ctx.get("weekly_budget_au")
+        day_cap = None
+        if budget_au:
+            share = float((cfg.get("validation") or {}).get("max_day_share_of_week", 0.45))
+            day_cap = budget_au * share
+        elif chronic:
+            day_cap = chronic * cfg["fitness"]["r1_daily_cap_ratio"]
+        if day_cap and day_au > day_cap:
             results.append({"rule": "R1", "level": "REJECT",
-                            "evidence": f"{day}: {day_au} AU > {round(chronic * cfg['fitness']['r1_daily_cap_ratio'], 1)} AU",
-                            "message": f"{day} 负荷超过单日上限"})
+                            "evidence": f"{day}: {day_au} AU > {round(day_cap, 1)} AU",
+                            "message": f"{day} 负荷超过单日上限（周预算的 "
+                                       f"{round(day_cap / budget_au * 100) if budget_au else '—'}%）"})
 
     q_max = 2 if ctx.get("cut_mode") else 3
     if quality_count > q_max:
@@ -489,10 +517,25 @@ def validate_week_plan(week: dict, ctx: dict, cfg: dict) -> list[dict]:
                         "evidence": f"长距离 {long_au} AU 占 {round(long_au/total_au*100)}%",
                         "message": "长距离占比超 30%"})
 
-    if total_au > 0 and low_au / total_au < 0.75:
-        results.append({"rule": "R7", "level": "WARN",
-                        "evidence": f"低强度占比 {round(low_au/total_au*100)}% < 75%",
-                        "message": "低强度（极化分布）占比不足"})
+    # R7：低强度**时间**占比（不是负荷占比）。负荷口径下 45 min @ RPE 8
+    # 等于 120 min @ RPE 3，按负荷算永远不达标，也不符合极化模型的本意。
+    # 目标随周预算分档（量越大要求越高），只统计耐力项目——攀岩/力量不属于极化分布。
+    endurance = ctx.get("endurance_sports") or ("run",)
+    end_sessions = [s for s in sessions_all if s.get("sport_id") in endurance]
+    end_min = sum(int(s.get("planned_min") or 0) for s in end_sessions)
+    end_low = sum(int(s.get("planned_min") or 0) for s in end_sessions
+                  if (s.get("planned_rpe") or 0) <= 4)
+    budget = ctx.get("weekly_budget_au") or ctx.get("chronic_load", 0) * 7
+    if end_min > 0 and budget:
+        from .templates import low_time_target
+        tgt = low_time_target(budget, cfg)
+        share = end_low / end_min
+        if share < tgt["target"] - 1e-6:
+            results.append({
+                "rule": "R7", "level": "WARN",
+                "evidence": (f"耐力课低强度时间 {round(share*100)}% < 目标 "
+                             f"{round(tgt['target']*100)}%（周预算 {int(budget)} AU 档）"),
+                "message": "低强度（极化分布）时间占比不足，应把高强度课压到下限、把时间换成轻松课"})
 
     prev = ctx.get("prev_week_load")
     band = ctx.get("acwr_band", "green")
@@ -544,15 +587,38 @@ def validate_week_plan(week: dict, ctx: dict, cfg: dict) -> list[dict]:
             break
 
     cal = ctx.get("calendar_grid") or {}
-    windows = cal.get("windows", [])
+    windows = cal.get("windows") or []
     if windows:
+        by_day: dict[str, list[dict]] = {}
+        for w in windows:
+            d = str(w.get("day") or "").strip().lower()[:3]
+            by_day.setdefault(d, []).append(w)
+        by_date: dict[str, list[dict]] = {}
         for s in sessions_all:
-            venue = s.get("venue_need")
-            if venue and not any(w.get("venue") == venue for w in windows):
+            by_date.setdefault(s.get("date"), []).append(s)
+        for day, sess in by_date.items():
+            day_w = by_day.get(day) or []
+            if not day_w:
                 results.append({"rule": "R14", "level": "WARN",
-                                "evidence": f"槽位 {s.get('slot')} 需要 {venue} 但无可用窗口",
+                                "evidence": f"{day} 有 {len(sess)} 节课，但可用时段里没有这一天",
                                 "message": "槽位落在可用时间窗口之外"})
-                break
+                continue
+            capacity = sum(_hhmm_min(w.get("end")) - _hhmm_min(w.get("start"))
+                           for w in day_w)
+            need = sum(int(s.get("planned_min") or 0) for s in sess)
+            if capacity > 0 and need > capacity:
+                results.append({"rule": "R14", "level": "WARN",
+                                "evidence": f"{day} 需 {need} min，可用 {capacity} min",
+                                "message": "当天课量超过可用时段总长，需拆课或换日"})
+                continue
+            venues = {w.get("venue") for w in day_w if w.get("venue")}
+            for s in sess:
+                venue = s.get("venue_need")
+                if venue and venue not in venues:
+                    results.append({"rule": "R14", "level": "WARN",
+                                    "evidence": f"槽位 {s.get('slot')} 需要 {venue}，{day} 无该场地窗口",
+                                    "message": "槽位落在可用时间窗口之外"})
+                    break
 
     r15 = [c for c in interference_conflicts(sessions_all, ctx.get("cut_mode", False)) if c["rule"] == "R15"]
     if r15:

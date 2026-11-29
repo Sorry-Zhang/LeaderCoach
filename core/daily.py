@@ -11,6 +11,7 @@ from .engine import (
     evaluate_reds,
 )
 from . import cycle as cyclemod
+from . import onboarding as onboardingmod
 from . import sleep_health
 from . import store_ext
 from .db import active_source
@@ -44,6 +45,74 @@ def _loads_by_day(conn, end_day: date, lookback: int = 120, source: str = "garmi
     for r in srows:
         out[r["d"]] = out.get(r["d"], 0.0) + (r["load"] or 0.0)
     return out
+
+def observed_weekly_load(conn, cfg: dict, day: str,
+                         window_days: int | None = None) -> dict:
+    """观测周量：近 N 天的实际负荷 ÷ 覆盖天数 × 7。
+
+    为什么需要：CTL 是 EWMA，冷启动期从 0 开始爬，`7×CTL` 会严重低估这个人
+    **已经在做**的量。实测新手 8 天 ×160 AU → CTL≈8 → 7×CTL=56 AU，而真实周量
+    约 1120 AU。拿 56 当周预算去压课，压出来的课表与他的实际训练无关。
+
+    覆盖天数从「第一个有负荷的日子」算到窗口末尾（含休息日），所以是真实周均，
+    不是「有训练的日子均值」——后一种会高估。
+    """
+    window = int(window_days or (cfg.get("templates") or {}).get(
+        "warmup_budget_window_days", 28))
+    end = date.fromisoformat(str(day)[:10])
+    by_day = _loads_by_day(conn, end, lookback=window - 1, source=_src(cfg))
+    loaded = {d: v for d, v in by_day.items() if v and v > 0}
+    if not loaded:
+        return {"available": False, "window_days": window, "weekly_au": None,
+                "total_au": 0.0, "covered_days": 0,
+                "first_day": None, "last_day": None}
+    first = date.fromisoformat(min(loaded))
+    span = max(1, min(window, (end - first).days + 1))
+    total = round(sum(loaded.values()), 1)
+    # 单次课负荷的中位数：用来给新课设上限（不让一节课突然是平时的 3 倍）
+    sessions = conn.execute(
+        "SELECT load_final FROM activities WHERE source=? AND load_final > 0 "
+        "AND substr(start_time,1,10) >= ? AND substr(start_time,1,10) <= ?",
+        (_src(cfg), min(loaded), max(loaded))).fetchall()
+    vals = sorted(float(r["load_final"]) for r in sessions)
+    median = vals[len(vals) // 2] if vals else None
+    if vals and len(vals) % 2 == 0:
+        median = round((vals[len(vals) // 2 - 1] + vals[len(vals) // 2]) / 2, 1)
+    return {"available": True, "window_days": window,
+            "weekly_au": round(total / span * 7, 1),
+            "total_au": total, "covered_days": span,
+            "sessions": len(vals), "median_session_au": median,
+            "first_day": min(loaded), "last_day": max(loaded)}
+
+
+def week_budget(conn, cfg: dict, day: str, ctl: float,
+                flags: list | None = None) -> tuple[float, dict]:
+    """周预算基准：稳定期 7×CTL，warmup / CTL 与实际脱节时用观测周量。
+
+    这个函数必须被排课与校验共用：预算基准换了而校验器仍拿 7×CTL 当
+    `chronic_load`，warmup 的课表就会被 R1 判成「单日负荷超上限」
+    （CTL 28 → 单日上限 ≈42 AU，而课表里第一节就有 520 AU）。
+    """
+    from .templates import budget_formula
+
+    ctl_budget = budget_formula(ctl, 1.0)
+    warmup = "warmup" in (flags or [])
+    obs = observed_weekly_load(conn, cfg, day)
+    weekly = obs.get("weekly_au")
+    if obs.get("available") and weekly:
+        # 方向性：观测值只用来「抬高被低估的预算」，不用来压低；
+        # 减量/伤停后 CTL 高而近期量低时，7×CTL 才是安全上限。
+        if warmup or ctl_budget < weekly * 2 / 3:
+            reason = ("warmup：数据不足 28 天" if warmup
+                      else f"CTL 预算 {ctl_budget} AU 低于观测周量 {weekly} AU 的 2/3")
+            return float(round(weekly)), {
+                "basis": "observed_warmup" if warmup else "observed_gap",
+                "ctl_au": ctl_budget, "observed": obs,
+                "note": f"{reason}；预算取观测周量，稳定后回到 7×CTL。",
+            }
+    return ctl_budget, {"basis": "ctl", "ctl_au": ctl_budget,
+                        "note": "" if not warmup else "warmup 但无可用负荷记录，退回 7×CTL"}
+
 
 def _load_series(conn, end_day: date, lookback: int = 120,
                  source: str = "garmin") -> list[float]:
@@ -137,8 +206,11 @@ def compute_engine_daily(conn, cfg: dict, day: str) -> dict:
     sleep_state["g8"] = sleep_health.g8_status(conn, cfg, day, sleep_state.get("score"))
 
     weights = cfg["readiness"]["weights"]
+    # warmup（无负荷历史或不足 28 天）时 TSB 没有基线：CTL=ATL=0 会插值成 75 分。
     readiness = compute_readiness(hrv_dev, tsb, sleep_h, rhr_dev, soreness, sleep_feel, weights,
-                                  sleep_score=sleep_state.get("score"))
+                                  sleep_score=sleep_state.get("score"),
+                                  tsb_valid=not warmup,
+                                  min_pillars=int(cfg["readiness"].get("min_pillars", 2)))
 
     cycle_flags = _cycle_flags(conn, end, cfg)
 
@@ -213,7 +285,7 @@ def compute_engine_daily(conn, cfg: dict, day: str) -> dict:
         "gates_triggered": json.dumps(forecast, ensure_ascii=False),
         "flags": json.dumps(flags, ensure_ascii=False),
         "param_version": cfg["_root"] and "p2026-10",
-        "calc_version": "1.3",
+        "calc_version": "1.8",
     }
     cols = list(row.keys())
     conn.execute(
@@ -322,6 +394,8 @@ def build_daily_brief(conn, cfg: dict, day: str | None = None) -> dict:
 
     return {
         "date": day,
+        # 冷启动门控：can_plan=false 时不得给任何时长/AU/配速（见 core/onboarding.py）
+        "onboarding": onboardingmod.status(conn, cfg, day),
         "recovery": {
             "sleep_hours": dm["sleep_hours"] if dm else None,
             "sleep_stages": {

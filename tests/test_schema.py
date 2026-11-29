@@ -81,11 +81,15 @@ def test_mcp_tools_all_registered():
         "get_audit_log", "get_learning_status", "log_subjective", "log_strength",
         "log_activity_rpe", "log_body_metrics", "log_cycle_period", "log_cycle_daily",
         "log_injury", "save_week_plan", "activate_week_plan",
+        # 冷启动建档通道（core/onboarding.py）
+        "get_onboarding_state", "save_athlete_profile",
+        "save_sport_registry", "save_availability", "set_goal",
+        "complete_onboarding",
     }
     assert must <= names, f"缺失工具：{sorted(must - names)}"
     leaked = {n for n in names if n.startswith("_")}
     assert not leaked, f"辅助函数被误注册为工具：{sorted(leaked)}"
-    assert len(names) == 22, f"工具数应为 22，实际 {len(names)}：{sorted(names)}"
+    assert len(names) == 28, f"工具数应为 28，实际 {len(names)}：{sorted(names)}"
 
 def test_reconcile_stale_sync_jobs():
     """进程中途退出会留下永久 running 的僵尸 job；回收逻辑必须把它收成 interrupted，

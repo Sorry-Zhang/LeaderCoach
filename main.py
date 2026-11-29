@@ -127,11 +127,30 @@ def cmd_today(cfg, args=None):
     finally:
         conn.close()
 
+    # 冷启动门控：不给任何时长/AU/配速，只说缺什么、怎么补
+    if r.get("error") == "E_ONBOARDING_REQUIRED":
+        st = r.get("onboarding") or {}
+        print(f"{r['日期']} {r['星期']}  |  {r['error']}")
+        print(f"状态：{st.get('label')}（state={st.get('state')}）")
+        for m in st.get("missing_fields") or []:
+            print(f"  缺少  {m['label']:<14} {m['why']}")
+        base = st.get("baseline") or {}
+        if base:
+            print(f"  基线  带负荷训练日 {base.get('load_days', 0)} 天"
+                  f"（需 ≥ {base.get('required_days')}）"
+                  f"  来源 {base.get('source')}")
+        print(f"下一步：{st.get('next_action')}")
+        raise SystemExit(2)
+
     st = r["状态"]
     print(f"{r['日期']} {r['星期']}  |  诊断 {r['诊断']}  |  模板 {r['模板']}")
     print(f"CTL {st['CTL']}  ATL {st['ATL']}  TSB {st['TSB']}  "
           f"ACWR {st['ACWR']}  Readiness {st['Readiness']}")
     print(f"训练预测 {r['训练预测'] or '无'}  |  调整 {r['调整'] or '无'}")
+    print(f"周预算 {r['周预算_AU']} AU（{r.get('预算基准') or 'ctl'}）"
+          f"  |  周课量 {r.get('周课量_AU') or 0} AU")
+    for w in r.get("计划告警") or []:
+        print(f"⚠ {w}")
     print("-" * 56)
     for s in r["今日安排"]:
         if "说明" in s and "项目" not in s:
@@ -247,41 +266,209 @@ def cmd_verify(cfg, args):
     r = dbmod.verify(cfg, args.db)
     print(json.dumps(r, ensure_ascii=False, indent=2))
 
+ROLE_ALIAS = {"主项": "primary", "次项": "secondary", "支撑": "support",
+              "固定": "fixed", "固定项": "fixed", "primary": "primary",
+              "secondary": "secondary", "support": "support", "fixed": "fixed"}
+SPORT_DEFAULTS = {
+    "run": ("跑步", "run_family", "srpe+hr_cross", "lower_impact"),
+    "strength": ("力量", "strength", "srpe", "exercise_level"),
+    "other": ("其他", "unclassified", "srpe", "unclassified"),
+}
+
+
+def _ask(prompt, default=None, cast=None, check=None):
+    """交互问答：回车保留默认值；非法输入重问（最多 3 次）。"""
+    shown = f" [当前 {default}]" if default not in (None, "") else ""
+    for _ in range(3):
+        raw = input(f"{prompt}{shown}：").strip()
+        if not raw:
+            return default
+        try:
+            value = cast(raw) if cast else raw
+        except (TypeError, ValueError):
+            print("  输入格式不对，再试一次")
+            continue
+        if check:
+            ok, msg = check(value)
+            if not ok:
+                print(f"  {msg}")
+                continue
+        return value
+    return default
+
+
+def _ask_choice(prompt, choices, default=None):
+    return _ask(f"{prompt}（{'/'.join(choices)}）", default,
+                lambda x: x.strip().lower(),
+                check=lambda v: (v in choices, f"只能是 {'/'.join(choices)}"))
+
+
+def _in_range(lo, hi):
+    return lambda v: (lo <= v <= hi, f"应在 {lo}–{hi} 之间")
+
+
+def _safe_date(text):
+    try:
+        from datetime import date as _date
+        return _date.fromisoformat(str(text)[:10]).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_sports(text):
+    """`run=主项,strength=支撑` → save_sport_registry 的 sports[]。"""
+    out = []
+    for i, item in enumerate(str(text).replace("，", ",").split(",")):
+        item = item.strip()
+        if not item:
+            continue
+        sid, _, role_raw = item.partition("=")
+        sid = sid.strip().lower()
+        role = ROLE_ALIAS.get(role_raw.strip(),
+                              "primary" if (i == 0 and not role_raw) else "support")
+        display, family, load_path, pattern = SPORT_DEFAULTS.get(
+            sid, (sid, "unclassified", "srpe", "unclassified"))
+        out.append({"sport_id": sid, "display_name": display, "family": family,
+                    "role": role, "load_path": load_path, "pattern": pattern,
+                    "priority": min(3, i + 1)})
+    return out
+
+
+def _profile_wizard(cfg, conn) -> dict:
+    """交互式问卷。回车＝保留现值；sex 必填（它决定周期/RED-S 与睡眠口径）。"""
+    prof = conn.execute("SELECT * FROM athlete_profile WHERE id=1").fetchone()
+    cur = dict(prof) if prof else {}
+    print("=== 运动档案向导（回车保留默认/现值）===")
+
+    print("\n[1/4 身份]")
+    sex = _ask_choice("生理性别（必填）", ("male", "female"), cur.get("sex"))
+    if not sex:
+        print("✗ 生理性别必填：不能用默认值代替一个会影响周期判定的字段")
+        raise SystemExit(2)
+    birth = _ask("出生年（四位）", cur.get("birth_year"), int, _in_range(1900, 2025))
+    height = _ask("身高 cm", cur.get("height_cm"), float, _in_range(120, 230))
+    tz = _ask("时区", "Asia/Shanghai")
+
+    print("\n[2/4 生理锚点]")
+    hr_max = _ask("最大心率 HRmax（没有就回车，稍后做递升测试）",
+                  cur.get("hr_max"), int, _in_range(100, 230))
+    hr_rest = _ask("静息心率 HRrest（晨起未起床时）", cur.get("hr_rest"), int,
+                   _in_range(30, 110))
+    sleep = _ask("每晚睡多久算睡够（h）", cur.get("sleep_need_h") or 7.5, float,
+                 _in_range(4, 12))
+    lthr = _ask("乳酸阈心率 LTHR（30 min TT 后 20 min 均心率；回车=按历史估计）",
+                cur.get("lthr"), int, _in_range(100, 230))
+    contra = _ask_choice("避孕方式", ("none", "hormonal", "hormonal_continuous",
+                                     "nonhormonal"), cur.get("contraception") or "none")
+
+    print("\n[3/4 目标]")
+    goal = _ask("目标（如：半马 1:25）", cur.get("goal_text"))
+    race = _ask("目标赛事日期 YYYY-MM-DD（回车跳过）", cur.get("race_date"),
+                None, check=lambda v: (bool(_safe_date(v)), "要 YYYY-MM-DD"))
+
+    print("\n[4/4 运动组合与可用时段]")
+    active = [r["sport_id"] for r in conn.execute(
+        "SELECT sport_id FROM sport_registry WHERE active=1 ORDER BY priority")]
+    print(f"  当前项目：{', '.join(active) or '无'}")
+    sports_text = _ask("项目与角色（如 run=主项,strength=支撑；回车保留现有）", None)
+    return {
+        "sex": sex, "birth_year": birth, "height_cm": height, "timezone": tz,
+        "hr_max": hr_max, "hr_rest": hr_rest, "sleep_need_h": sleep,
+        "lthr": lthr, "contraception": contra,
+        "goal_text": goal, "race_date": _safe_date(race) if race else None,
+        "sports_text": sports_text,
+        "windows": [{"day": d, "start": "19:00", "end": "20:30"}
+                    for d in ("mon", "tue", "wed", "thu", "fri")]
+                   + [{"day": d, "start": "08:00", "end": "10:00"}
+                      for d in ("sat", "sun")],
+    }
+
+
 def cmd_profile(cfg, args):
-    from core import hr_zones
+    """建/改运动档案。
+
+    非交互（脚本、文档示例）必须显式给 `--sex`：原来默认写 female，
+    等于替用户编了一个会影响周期与 RED-S 判定的字段。
+    """
+    from core import onboarding
+
     conn = dbmod.get_conn(cfg)
     try:
-        if args.interactive:
-            print("=== 运动档案初始化（回车用默认值）===")
-            sex = input("生理性别 (male/female，默认 female)：").strip() or "female"
-            hr_max = _int(input("最大心率 hr_max（无则回车，稍后做递升测试）：")) or 0
-            hr_rest = _int(input("静息心率 hr_rest（无则回车）：")) or 0
-            sleep = _float(input("睡眠需求小时数（默认 7.5）：")) or 7.5
-            contra = input("避孕方式 none/hormonal/hormonal_continuous/nonhormonal（默认 none）：").strip() or "none"
-            lthr = _int(input("乳酸阈心率 LTHR（30 min TT 后 20 min 均心率；无则回车，按历史估计）：")) or 0
-            model = input("分区口径 lthr/hrmax（默认 lthr）：").strip() or "lthr"
+        explicit = any(getattr(args, k, None) is not None for k in (
+            "sex", "birth_year", "height_cm", "hr_max", "hr_rest", "sleep_need_h",
+            "lthr", "contraception", "goal_text", "race_date", "sports", "timezone"))
+        interactive = bool(getattr(args, "interactive", False)) or (
+            not explicit and sys.stdin.isatty())
+
+        if interactive:
+            answers = _profile_wizard(cfg, conn)
+            fields = {k: answers[k] for k in (
+                "sex", "birth_year", "height_cm", "hr_max", "hr_rest",
+                "sleep_need_h", "lthr", "contraception", "goal_text", "race_date")
+                if answers.get(k) is not None}
+            sports_text = answers.get("sports_text")
+            windows = answers.get("windows")
+            tz = answers.get("timezone")
         else:
-            sex, hr_max, hr_rest, sleep, contra, lthr, model = (
-                "female", 0, 0, 7.5, "none", 0, "lthr")
-        conn.execute(
-            "INSERT INTO athlete_profile(id, sex, hr_max, hr_max_source, hr_rest, hr_rest_source, "
-            "sleep_need_h, hr_zones, contraception, updated_at) VALUES(1,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(id) DO UPDATE SET sex=excluded.sex, hr_max=excluded.hr_max, "
-            "hr_max_source=excluded.hr_max_source, hr_rest=excluded.hr_rest, "
-            "hr_rest_source=excluded.hr_rest_source, sleep_need_h=excluded.sleep_need_h, "
-            "hr_zones=excluded.hr_zones, contraception=excluded.contraception, updated_at=excluded.updated_at",
-            (sex, hr_max or None, "field_test" if hr_max else None,
-             hr_rest or None, "field_test" if hr_rest else None, sleep,
-             json.dumps({"b1_low": 90, "b2_low": 110, "b3_low": 130,
-                         "b4_low": 150, "b5_low": 165}), contra, _now()))
-        conn.commit()
-        # 分区单独由 hr_zones 统一算（口径、锚点、来源都记在档案里）
-        res = hr_zones.apply(conn, cfg, lthr=lthr or None, model=model,
-                             source="field_test" if lthr else None)
-        print("档案已保存")
-        print(f"心率五区：{res['model']} 口径，锚点 {res['anchor']} bpm"
-              f"（来源 `{res['lthr_source'] or '-'}`）" +
-              ("；⚠ 锚点是估计值，建议做一次 30 min TT" if res["provisional"] else ""))
+            if not getattr(args, "sex", None):
+                print("✗ 非交互模式必须显式指定 --sex male|female")
+                print("  例：python main.py profile init --sex male --hr-max 194 --hr-rest 51")
+                print("  交互问卷：python main.py profile init --interactive")
+                raise SystemExit(2)
+            fields = {k: getattr(args, k) for k in (
+                "sex", "birth_year", "height_cm", "hr_max", "hr_rest",
+                "sleep_need_h", "lthr", "contraception", "goal_text", "race_date")
+                if getattr(args, k, None) is not None}
+            sports_text = getattr(args, "sports", None)
+            windows = None
+            tz = getattr(args, "timezone", None)
+
+        try:
+            out = onboarding.save_profile(conn, cfg, **fields)
+        except ValueError as e:
+            print(f"E_INVALID_ARGUMENT：{e}")
+            raise SystemExit(2)
+        print(f"档案已保存：{', '.join(out['saved'])}")
+        zones = out.get("zones") or {}
+        if zones.get("anchor"):
+            print(f"心率五区：{zones.get('model')} 口径，锚点 {zones['anchor']} bpm"
+                  f"（来源 `{zones.get('lthr_source') or '-'}`）"
+                  + ("；⚠ 锚点是估计值，建议做一次 30 min TT" if zones.get("provisional") else ""))
+
+        if sports_text:
+            try:
+                onboarding.save_sport_registry(conn, cfg, sports=_parse_sports(sports_text))
+                print(f"运动组合：{sports_text}")
+            except ValueError as e:
+                print(f"E_INVALID_ARGUMENT（运动组合）：{e}")
+                raise SystemExit(2)
+
+        avail = windows or None
+        if not avail and getattr(args, "availability", None):
+            from pathlib import Path as _P
+            raw = args.availability
+            try:
+                avail = (json.loads(raw) if raw.strip().startswith("[")
+                         else json.loads(_P(raw).read_text(encoding="utf-8")))
+            except (ValueError, OSError) as e:
+                print(f"E_INVALID_ARGUMENT（可用时段）：{e}")
+                raise SystemExit(2)
+        if avail:
+            try:
+                onboarding.save_availability(conn, cfg, windows=avail, timezone=tz)
+                print("可用时段：已写入 calendar_grid")
+            except ValueError as e:
+                print(f"E_INVALID_ARGUMENT（可用时段）：{e}")
+                raise SystemExit(2)
+
+        # 状态在运动组合/可用时段写完之后再取，否则永远显示「还没声明项目」
+        st = onboarding.status(conn, cfg)
+        print(f"\n冷启动状态：{st['label']}（{st['state']}）  can_plan={st['can_plan']}")
+        if st["blocked_reasons"]:
+            print(f"  还差：{', '.join(st['blocked_reasons'])}")
+        print(f"下一步：{st['next_action']}")
+        print("数据来源（garmin/coros）在 config.toml 的 [source] / [garmin_plugin] 里配，"
+              "配好后跑 python main.py sync")
     finally:
         conn.close()
 
@@ -345,6 +532,63 @@ def _float(s):
         return float(s)
     except ValueError:
         return 0.0
+
+def cmd_onboarding(cfg, args=None):
+    """冷启动建档：看状态、声明运动组合、收尾。
+
+    对话里可走 6 个 MCP 工具（save_athlete_profile 等）；这个命令是 CLI 对等面，
+    供没有接 LLM 或不方便推确认码的场景使用。
+    """
+    from core import onboarding
+    conn = dbmod.get_conn(cfg)
+    try:
+        acted = False
+        if getattr(args, "sports", None):
+            raw = args.sports
+            if raw.strip().startswith("["):
+                sports = json.loads(raw)
+            else:
+                sports = json.loads(open(raw, encoding="utf-8").read())
+            try:
+                out = onboarding.save_sport_registry(conn, cfg, sports=sports)
+            except ValueError as e:
+                print(f"E_INVALID_ARGUMENT：{e}")
+                raise SystemExit(2)
+            print(f"运动组合已写入：{', '.join(out['declared'])}")
+            if out["deactivated"]:
+                print(f"  失活（有历史活动，保留记录）：{', '.join(out['deactivated'])}")
+            if out["deleted"]:
+                print(f"  删除（无历史活动）：{', '.join(out['deleted'])}")
+            for w in out["warnings"]:
+                print(f"  ⚠ {w}")
+            acted = True
+        if getattr(args, "complete", False):
+            out = onboarding.complete_onboarding(conn, cfg)
+            if out.get("error"):
+                print(f"{out['error']}：{out['message']}")
+                raise SystemExit(2)
+            print(out["message"])
+            acted = True
+
+        st = onboarding.status(conn, cfg)
+        if acted:
+            print()
+        print(f"冷启动状态：{st['label']}（state={st['state']}）  can_plan={st['can_plan']}")
+        if st["blocked_reasons"]:
+            print(f"  阻断：{', '.join(st['blocked_reasons'])}")
+        for m in st["missing_fields"]:
+            print(f"  缺少  {m['label']:<14} {m['why']}")
+        combo = ('已确认' if st['sports']['declared'] else '未声明（当前是 db/seed.sql 的种子默认值）')
+        print(f"  运动组合：{combo}" + (f"（{', '.join(st['sports']['active'])}）"
+                                         if st['sports']['declared'] else ""))
+        b = st["baseline"]
+        print(f"  基线：带负荷训练日 {b['load_days']} 天（需 ≥{b['required_days']}，"
+              f"可信 {onboarding.TRUST_BASELINE_DAYS} 天）  来源 {b['source']}")
+        if st.get("next_question"):
+            print(f"下一步问：{st['next_question']}")
+        print(f"下一步：{st['next_action']}")
+    finally:
+        conn.close()
 
 def cmd_prompt(cfg, args=None):
     conn = dbmod.get_conn(cfg)
@@ -430,7 +674,23 @@ def main(argv=None):
 
     pp = sub.add_parser("profile", help="初始化/更新运动档案")
     pp.add_argument("action", nargs="?", default="init", help="init / update（可省略）")
-    pp.add_argument("--interactive", action="store_true")
+    pp.add_argument("--interactive", action="store_true",
+                    help="交互问卷（默认在有终端时进入）")
+    # 非交互模式：必须显式 --sex，其余可缺（缺的字段保持原值/留空）
+    pp.add_argument("--sex", choices=["male", "female"])
+    pp.add_argument("--birth-year", type=int, dest="birth_year")
+    pp.add_argument("--height-cm", type=float, dest="height_cm")
+    pp.add_argument("--hr-max", type=int, dest="hr_max")
+    pp.add_argument("--hr-rest", type=int, dest="hr_rest")
+    pp.add_argument("--sleep-need-h", type=float, dest="sleep_need_h")
+    pp.add_argument("--lthr", type=int)
+    pp.add_argument("--contraception",
+                    choices=["none", "hormonal", "hormonal_continuous", "nonhormonal"])
+    pp.add_argument("--goal-text", dest="goal_text")
+    pp.add_argument("--race-date", dest="race_date")
+    pp.add_argument("--timezone")
+    pp.add_argument("--sports", help="运动组合，如 run=主项,strength=支撑")
+    pp.add_argument("--availability", help="可用时段 JSON（内联或 .json 路径）")
 
     zp = sub.add_parser("zones", help="查看/切换心率五区（默认乳酸阈口径）")
     zp.add_argument("--model", choices=["lthr", "hrmax"], help="切换口径")
@@ -447,6 +707,11 @@ def main(argv=None):
     ap.add_argument("--show-paces", action="store_true", help="打印当前配速表")
 
     sub.add_parser("prompt", help="打印编译后的教练系统提示词")
+
+    ob = sub.add_parser("onboarding", help="冷启动建档：看状态 / 声明运动组合 / 收尾")
+    ob.add_argument("--sports", help="运动组合 JSON（内联或 .json 文件路径），整表替换")
+    ob.add_argument("--complete", action="store_true", help="校验齐全后置 ready")
+    ob.set_defaults(func=cmd_onboarding)
 
     np = sub.add_parser("notify", help="测试通知")
     np.add_argument("--test", action="store_true")
@@ -487,6 +752,7 @@ def main(argv=None):
         "backup": cmd_backup, "verify": cmd_verify, "profile": cmd_profile,
         "zones": cmd_zones, "anchors": cmd_anchors,
         "prompt": cmd_prompt, "notify": cmd_notify, "tool": cmd_tool,
+        "onboarding": cmd_onboarding,
         "health": cmd_health, "subjective": cmd_subjective, "labels": cmd_labels,
         "today": cmd_today,
     }

@@ -11,6 +11,7 @@ from typing import Optional
 from mcp.server.fastmcp import FastMCP
 
 from core import db as dbmod
+from core import onboarding
 from core import store
 from core import daily as dailymod
 from core import learning
@@ -77,6 +78,19 @@ def _validation_ctx(conn, week_start: str) -> dict:
     d = date.fromisoformat(week_start)
     end = d + timedelta(days=6)
     ctl = _ctl_now(conn)
+    # 单日上限必须与「排课用的预算基准」一致，否则 warmup 的课表会被 R1 判成超限
+    # （CTL=28 → 单日上限 ≈42 AU，而用户实际一节就是 520 AU）。
+    flags_row = conn.execute(
+        "SELECT flags FROM engine_daily WHERE source=? ORDER BY date DESC LIMIT 1",
+        (_src(),)).fetchone()
+    flags = []
+    if flags_row and flags_row["flags"]:
+        try:
+            flags = json.loads(flags_row["flags"])
+        except ValueError:
+            flags = []
+    weekly_budget, basis = dailymod.week_budget(conn, _cfg, week_start, ctl, flags)
+    chronic_load = round(weekly_budget / 7.0, 2) if weekly_budget else ctl
     prev = 0.0
     rows = conn.execute(
         "SELECT COALESCE(SUM(load_final),0) s FROM activities WHERE source=? "
@@ -109,9 +123,16 @@ def _validation_ctx(conn, week_start: str) -> dict:
     from core.engine import acwr_band
     band = acwr_band(acwr, _cfg) if acwr is not None else "green"
     return {
-        "chronic_load": ctl, "prev_week_load": round(prev, 1), "cut_mode": cut_mode,
+        "chronic_load": chronic_load, "chronic_basis": basis["basis"],
+        "weekly_budget_au": weekly_budget,
+        "prev_week_load": round(prev, 1), "cut_mode": cut_mode,
         "forecast_hits": _recent_forecast(conn), "acwr_band": band, "acwr": acwr,
         "injury_constraints": inj, "mesocycle_states": meso, "maintenance_floor": floor,
+        # R7：只统计耐力项目的时间占比
+        "endurance_sports": [r["sport_id"] for r in conn.execute(
+            "SELECT sport_id FROM sport_registry WHERE active=1 AND family='run_family'")] or ["run"],
+        # R14：每周可用时段（未填时为空 dict，校验器据此跳过）
+        "calendar_grid": onboarding.calendar(conn),
         "template_target_au": None, "week_index_in_block": None, "block_reduced": False,
         "cycle_heavy_flow_dates": set(), "history_heavy_cramps": False,
         "below_floor_prev_week": False, "forecast_load_reduced": False,
@@ -1258,12 +1279,180 @@ def log_injury(body_part: str, onset_date: str, status: str, side: Optional[str]
     finally:
         conn.close()
 
+# ── 冷启动：对话式建档案（S1/S2 写操作） ────────────────
+#
+# 设计：门控（core/onboarding.py）会拒绝排课，这里必须给出对应的填空通道，
+# 否则“拒绝排课”与“无法补档”就成了一对。写操作走现有 PendingStore，不新增机制。
+
+def _onb_write(tool: str, params: dict, conn, needs_code: bool, label: str, fn):
+    """统一确认流：S2 推确认码，S1 只回摘要等 confirm=true。"""
+    confirm = bool(params.get("confirm"))
+    code = params.get("confirm_code")
+    payload = {k: v for k, v in params.items() if k not in ("confirm", "confirm_code")}
+    if not confirm:
+        _, c = _store.open(tool, payload, needs_code)
+        if needs_code:
+            notifymod.notify(_cfg, f"确认码：{c}（{label}）", kind="code")
+            _audit(conn, tool, payload, "E_CONFIRM_REQUIRED", "待确认")
+            return {"error": "E_CONFIRM_REQUIRED",
+                    "message": "确认码已推送到您的设备，请念给我",
+                    "pending": payload}
+        _audit(conn, tool, payload, "E_CONFIRM_REQUIRED", "待确认")
+        return {"error": "E_CONFIRM_REQUIRED",
+                "message": "确认无误后带 confirm=true 再调一次",
+                "pending": payload}
+    res = _store.consume(tool, payload, code)
+    if not res["ok"]:
+        _audit(conn, tool, payload, res["error"], res.get("message", ""))
+        return {"error": res["error"], "message": res.get("message", "")}
+    try:
+        out = fn()
+    except ValueError as e:
+        _audit(conn, tool, payload, "E_INVALID_ARGUMENT", str(e))
+        return {"error": "E_INVALID_ARGUMENT", "message": str(e)}
+    _audit(conn, tool, payload, "ok", f"{label}已保存")
+    return {"ok": True, **out}
+
+
+@mcp.tool()
+def get_onboarding_state() -> dict:
+    """冷启动状态：还缺什么、下一步该问什么。只读。
+
+    每次教练会话（以及用户问“今天练什么”）之前先调它；返回：
+    `state`（new/profile_done/data_linked/ready）、`can_plan`、`blocked_reasons`、
+    `missing_fields[]`、`next_question`（该问的那一句话）、`sports`、`baseline`。
+    `can_plan=false` 时不得输出任何训练安排。
+    """
+    conn = _conn()
+    try:
+        st = onboarding.status(conn, _cfg)
+        _audit(conn, "get_onboarding_state", {}, "ok", st["state"])
+        return st
+    finally:
+        conn.close()
+
+
+@mcp.tool()
+def save_athlete_profile(sex: Optional[str] = None, birth_year: Optional[int] = None,
+                         height_cm: Optional[float] = None, hr_max: Optional[int] = None,
+                         hr_max_source: Optional[str] = None, hr_rest: Optional[int] = None,
+                         hr_rest_source: Optional[str] = None,
+                         sleep_need_h: Optional[float] = None, lthr: Optional[int] = None,
+                         lthr_source: Optional[str] = None,
+                         contraception: Optional[str] = None,
+                         goal_text: Optional[str] = None, race_date: Optional[str] = None,
+                         confirm: bool = False, confirm_code: Optional[str] = None) -> dict:
+    """写运动档案（**部分更新**：只传用户这次回答的字段，其余不动）。S2 需确认码。
+
+    sex 只接受 male/female；hr_max 100–230；hr_rest 30–110；sleep_need_h 4–12；lthr 100–230；
+    contraception 取 none/hormonal/hormonal_continuous/nonhormonal；race_date 为 YYYY-MM-DD。
+    写 hr_max/lthr 后会重算心率五区（不重算历史活动）。
+    """
+    conn = _conn()
+    try:
+        params = {"sex": sex, "birth_year": birth_year, "height_cm": height_cm,
+                  "hr_max": hr_max, "hr_max_source": hr_max_source,
+                  "hr_rest": hr_rest, "hr_rest_source": hr_rest_source,
+                  "sleep_need_h": sleep_need_h, "lthr": lthr, "lthr_source": lthr_source,
+                  "contraception": contraception, "goal_text": goal_text,
+                  "race_date": race_date, "confirm": confirm,
+                  "confirm_code": confirm_code}
+        given = {k: v for k, v in params.items()
+                 if k not in ("confirm", "confirm_code") and v is not None}
+        return _onb_write("save_athlete_profile", params, conn, True, "运动档案",
+                          lambda: onboarding.save_profile(conn, _cfg, **given))
+    finally:
+        conn.close()
+
+
+@mcp.tool()
+def save_sport_registry(sports: list, confirm: bool = False,
+                        confirm_code: Optional[str] = None) -> dict:
+    """声明运动组合（**整表替换**：没列出的项目会失活/删除）。S2 需确认码。
+
+    每个项目：
+      sport_id（英文小写，如 run）、display_name、
+      family（run_family/climb_family/strength/skill_fixed/unclassified）、
+      role（primary/secondary/support/fixed）、load_path（srpe/srpe+hr_cross/srpe+power）、
+      pattern（如下肢 lower_impact / 上肢拉 upper_pull_finger / exercise_level）、
+      priority 1–3、weekly_sessions_min/max、maintenance_floor_sessions、
+      target_load_share（0–1，合计应接近 1）、goal_text、goal_date。
+    有历史活动的旧项目只失活（active=0），不删记录。
+    """
+    conn = _conn()
+    try:
+        params = {"sports": sports, "confirm": confirm, "confirm_code": confirm_code}
+        return _onb_write("save_sport_registry", params, conn, True, "运动组合",
+                          lambda: onboarding.save_sport_registry(conn, _cfg, sports=sports))
+    finally:
+        conn.close()
+
+
+@mcp.tool()
+def save_availability(windows: list, timezone: Optional[str] = None,
+                      note: Optional[str] = None, confirm: bool = False,
+                      confirm_code: Optional[str] = None) -> dict:
+    """写每周可用训练时段 → calendar_grid（R14 槽位校验的输入）。S1：带 confirm=true 重调。
+
+    每个窗口：day（mon–sun）、start/end（HH:MM）、可选 venue、sport_id。
+    """
+    conn = _conn()
+    try:
+        params = {"windows": windows, "timezone": timezone, "note": note,
+                  "confirm": confirm, "confirm_code": confirm_code}
+        return _onb_write("save_availability", params, conn, False, "可用时段",
+                          lambda: onboarding.save_availability(
+                              conn, _cfg, windows=windows, timezone=timezone, note=note))
+    finally:
+        conn.close()
+
+
+@mcp.tool()
+def set_goal(sport_id: str, goal_text: str, goal_date: Optional[str] = None,
+             confirm: bool = False, confirm_code: Optional[str] = None) -> dict:
+    """设目标与赛事日期。S1：带 confirm=true 重调。主项的目标同步写入 athlete_profile。"""
+    conn = _conn()
+    try:
+        params = {"sport_id": sport_id, "goal_text": goal_text,
+                  "goal_date": goal_date, "confirm": confirm,
+                  "confirm_code": confirm_code}
+        return _onb_write("set_goal", params, conn, False, "训练目标",
+                          lambda: onboarding.set_goal(
+                              conn, _cfg, sport_id=sport_id, goal_text=goal_text,
+                              goal_date=goal_date))
+    finally:
+        conn.close()
+
+
+@mcp.tool()
+def complete_onboarding(confirm: bool = False,
+                        confirm_code: Optional[str] = None) -> dict:
+    """建档收尾：校验档案与运动组合齐全后置 ready。S1：带 confirm=true 重调。
+
+    缺字段返回 E_MISSING_FIELDS，未声明运动组合返回 E_NO_SPORTS。
+    完成后仍可能因缺训练基线而不能排课，用返回值里的 baseline.days_to_trustworthy 说明。
+    """
+    conn = _conn()
+    try:
+        params = {"confirm": confirm, "confirm_code": confirm_code}
+        return _onb_write("complete_onboarding", params, conn, False, "建档",
+                          lambda: onboarding.complete_onboarding(conn, _cfg))
+    finally:
+        conn.close()
+
+
 @mcp.tool()
 def save_week_plan(week_start: str, plan: dict, confirm: bool = False,
                    confirm_code: Optional[str] = None) -> dict:
     conn = _conn()
     try:
         params = {"week_start": week_start, "plan": plan}
+        # 冷启动门控：档案/基线不足时不允许存训练计划（否则等于把模板数字当处方）
+        from core import onboarding
+        gate = onboarding.planning_gate(conn, _cfg)
+        if gate is not None:
+            _audit(conn, "save_week_plan", params, "E_ONBOARDING_REQUIRED", "档案/基线不足")
+            return gate
         if not confirm:
             ctx = _validation_ctx(conn, week_start)
             from core.engine import validate_week_plan, summarize_validation

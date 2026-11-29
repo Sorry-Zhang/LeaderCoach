@@ -22,6 +22,37 @@ def capability_matrix(conn) -> list[dict]:
         })
     return out
 
+ROLE_LABEL = {"primary": "主项", "secondary": "次项", "support": "支撑", "fixed": "固定项"}
+ROLE_ORDER = ("primary", "secondary", "support", "fixed")
+
+
+def sport_roles(conn) -> str:
+    """提示词首行的项目描述，从 sport_registry 渲染，不写死任何人的组合。"""
+    try:
+        rows = conn.execute(
+            "SELECT sport_id, display_name, role FROM sport_registry "
+            "WHERE active=1 ORDER BY priority, sport_id").fetchall()
+    except Exception:  # noqa: BLE001
+        rows = []
+    if not rows:
+        return "尚未声明运动组合（先 save_sport_registry）"
+    buckets: dict[str, list[str]] = {}
+    for r in rows:
+        role = r["role"]
+        # other 是未分类活动的收容项目，不是用户声明的运动，不进角色描述
+        if role is None or r["sport_id"] == "other":
+            continue
+        buckets.setdefault(role, []).append(r["display_name"] or r["sport_id"])
+    if not buckets:
+        return "已声明项目未设角色（role），请在 save_sport_registry 里补 primary/secondary/support/fixed"
+    parts = []
+    for role in ROLE_ORDER + tuple(k for k in buckets if k not in ROLE_ORDER):
+        if role in buckets:
+            label = ROLE_LABEL.get(role, role)
+            parts.append(f"{label}：{'、'.join(buckets[role])}")
+    return "；".join(parts)
+
+
 def athlete_profile(conn) -> dict:
     r = conn.execute("SELECT * FROM athlete_profile WHERE id=1").fetchone()
     if not r:
@@ -80,14 +111,18 @@ def build_system_prompt(cfg: dict, conn) -> str:
     模型就会把分区/配速当成已验算的个人参数，给出过硬的处方。
     """
     from core import calibration
+    from core import onboarding as onboardingmod
     tpl = (Path(cfg["_root"]) / "coach" / "system_prompt.md.j2").read_text(encoding="utf-8")
     ap = athlete_profile(conn)
     cm = capability_matrix(conn)
     return (tpl
-            .replace("{{ENGINE_VERSION}}", "1.3")
+            .replace("{{ENGINE_VERSION}}", "1.8")
             .replace("{{SCHEMA_VERSION}}", "1.7")
             .replace("{{PARAM_VERSION}}", "p2026-10")
+            .replace("{{SPORT_ROLES}}", sport_roles(conn))
             .replace("{{ATHLETE_PROFILE_JSON}}", json.dumps(ap, ensure_ascii=False, indent=2))
+            .replace("{{ONBOARDING_STATE}}", json.dumps(
+                onboardingmod.status(conn, cfg), ensure_ascii=False, indent=2))
             .replace("{{CAPABILITY_MATRIX_JSON}}", json.dumps(cm, ensure_ascii=False, indent=2))
             .replace("{{GATES_TABLE}}", forecast_table(cfg))
             .replace("{{INTERFERENCE_MATRIX}}", interference_matrix())

@@ -7,9 +7,10 @@ from datetime import date
 from core import db as dbmod
 from core.adapt import adapt_week
 from core.config import load_config
+from core import daily as dailymod
 from core.daily import compute_engine_daily
 from core.templates import (budget_formula, build_week, ensure_quality_sessions,
-                              select_template)
+                              rebalance_intensity, select_template)
 from ml.anchor_profile import run as profile_run
 
 def _flags(conn, day: str) -> dict:
@@ -34,7 +35,35 @@ def _forecast_items(engine: dict) -> list:
     return v if isinstance(v, list) else []
 
 
+def _cap_session_load(week: dict, basis: dict) -> list[str]:
+    """把单节课负荷压到「观测单次中位数 × 1.6」以内，时长按 AU/RPE 反解。
+
+    只在预算基准来自观测值时启用：稳定期的 CTL 预算已经隐含了单次负荷水平，
+    而观测基准是「他最近在做多少」，单次上限才需要用数据兜住。
+    """
+    from core.templates import resync_from_au
+
+    if basis.get("basis") not in ("observed_warmup", "observed_gap"):
+        return []
+    median = (basis.get("observed") or {}).get("median_session_au")
+    if not median:
+        return []
+    limit = int(round(median * 1.6))
+    capped = []
+    for day, d in week["days"].items():
+        for s in d.get("sessions") or []:
+            au = s.get("planned_au") or 0
+            if au > limit and s.get("planned_rpe"):
+                s["planned_au"] = limit
+                resync_from_au(s)
+                capped.append(f"{day}:{s.get('slot')} {int(au)}→{limit} AU")
+    return capped
+
+
 def build_plan(conn, cfg, day: str, focus: str | None = None) -> dict:
+    # 冷启动门控放在这里而不是各调用方：任何生成课表的路径都绕不过去。
+    from core import onboarding
+    onboarding.require_planning(conn, cfg, day)
     ed = compute_engine_daily(conn, cfg, day)
     fl = _flags(conn, day)
     acwr = ed.get("acwr")
@@ -52,9 +81,15 @@ def build_plan(conn, cfg, day: str, focus: str | None = None) -> dict:
     sport_hist = {r["sport_id"]: r["c"] for r in conn.execute(
         "SELECT sport_id, COUNT(*) c FROM activities WHERE source=? GROUP BY sport_id",
         (dbmod.active_source(cfg),))}
+    registry = [dict(r) for r in conn.execute(
+        "SELECT sport_id, display_name, family, role, pattern, priority, active "
+        "FROM sport_registry WHERE active=1 ORDER BY priority, sport_id").fetchall()]
     sel = select_template(state, cfg)
-    budget = budget_formula(ed["ctl"], 1.0)
-    week = build_week(sel["template_id"], budget, cfg, t4_level=sel.get("t4_level"))
+    budget, basis = dailymod.week_budget(conn, cfg, day, ed["ctl"],
+                                        ed.get("flags") or [])
+    # registry 传进去：模板里的运动组合是作者的，用户没声明的槽位必须丢掉
+    week = build_week(sel["template_id"], budget, cfg, t4_level=sel.get("t4_level"),
+                      registry=registry)
     # **顺序很重要**：先补足质量课，再适配。
     # 反过来的话，adapt_week 会看到「两次轻松跑」而把其中一次换成骑行
     # （次要项目补位），随后 ensure_quality 又把周六的轻松跑升成质量课，
@@ -64,6 +99,26 @@ def build_plan(conn, cfg, day: str, focus: str | None = None) -> dict:
     except Exception:  # noqa: BLE001
         pass
     week = adapt_week(week, sport_hist, focus=focus, week_index=0)
+    # 观测基准下的单节上限：一节课不该是平时单次负荷的 1.6 倍以上
+    # （新手 CTL 低时，模板的质量课会按比例放大成他不曾做过的大课）
+    capped = _cap_session_load(week, basis)
+    if capped:
+        week.setdefault("au_trace", {})["session_cap_applied"] = capped
+    # 强度分布：把高强度课压到下限，把预算余量换成轻松时长（R7 的同一条规则）
+    endurance = [r["sport_id"] for r in registry if r.get("family") == "run_family"] or ["run"]
+    intensity = rebalance_intensity(week["days"], week.get("week_budget_au") or budget,
+                                    cfg, endurance_sports=endurance)
+    if intensity.get("moved_min") or intensity.get("trimmed"):
+        tr = week.setdefault("au_trace", {})
+        tr["intensity_rebalance"] = intensity
+        # 调节会改时长（进而改负荷），总量与超预算标记必须重算，
+        # 否则 today 显示的还是调节前的数
+        tr["planned_au_total_before_rebalance"] = tr.get("planned_au_total")
+        total = sum((s.get("planned_au") or 0)
+                    for d in week["days"].values() for s in d.get("sessions") or [])
+        tr["planned_au_total"] = total
+        target = week.get("week_budget_au") or budget
+        tr["over_budget"] = bool(target) and total > target * 1.05
     # 补上配速处方：没有锚点时 annotate_plan 会显式标注「未设锚点」，
     # 而不是编一个配速出来（见 docs/hypotheses.md H-010）
     try:
@@ -74,7 +129,8 @@ def build_plan(conn, cfg, day: str, focus: str | None = None) -> dict:
     except Exception:  # noqa: BLE001
         week["pace_anchor"] = None
     return {"day": day, "engine": ed, "state": state, "selection": sel,
-            "budget": budget, "week": week, "sport_hist": sport_hist}
+            "budget": budget, "budget_basis": basis,
+            "week": week, "sport_hist": sport_hist}
 
 def audit(plan: dict, diagnosis: dict) -> dict:
     week = plan["week"]
@@ -90,10 +146,14 @@ def audit(plan: dict, diagnosis: dict) -> dict:
 
     checks = []
     ctl = plan["engine"]["ctl"]
+    basis = plan.get("budget_basis") or {"basis": "ctl", "ctl_au": round(7 * ctl)}
+    target = basis.get("ctl_au") if basis["basis"] == "ctl" else plan.get("budget")
+    label = ("周预算 vs 7×CTL" if basis["basis"] == "ctl"
+             else "周预算 vs 观测周量（warmup）")
     checks.append({
-        "check": "周预算 vs 7×CTL",
-        "value": f"{week['week_budget_au']} / {round(7 * ctl)}",
-        "pass": abs(week["week_budget_au"] - 7 * ctl) <= max(30, 0.1 * 7 * ctl),
+        "check": label,
+        "value": f"{week['week_budget_au']} / {target}",
+        "pass": abs(week["week_budget_au"] - target) <= max(30, 0.1 * target),
     })
     checks.append({"check": "质量课数量 ≤2", "value": len(quality),
                    "pass": len(quality) <= 2})
@@ -161,8 +221,13 @@ def main(argv=None):
     cfg = load_config()
     conn = dbmod.get_conn(cfg)
     try:
-        prof = profile_run(conn)
-        plan = build_plan(conn, cfg, args.date, focus=prof.get("diagnosis", {}).get("focus"))
+        from core.onboarding import OnboardingRequired
+        try:
+            prof = profile_run(conn)
+            plan = build_plan(conn, cfg, args.date, focus=prof.get("diagnosis", {}).get("focus"))
+        except OnboardingRequired as e:
+            print(json.dumps(e.payload, ensure_ascii=False, indent=2))
+            raise SystemExit(2)
     finally:
         conn.close()
     report = {

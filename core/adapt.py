@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from .templates import resync_from_au, resync_from_minutes
+
 CORE_SPORT = "run"
 SECONDARY_SHARE = 0.20
 ROTATION_WEEKS = 4
-EASY_AU = 180
 QUALITY_PCT = 0.15
 
 def classify(hist: dict, sports: set) -> dict:
@@ -20,10 +21,11 @@ def classify(hist: dict, sports: set) -> dict:
     return out
 
 def _easy_session(note: str, sport: str = CORE_SPORT) -> dict:
-    return {"slot": "primary_easy", "sport_id": sport,
-            "pattern": "lower_cardio" if sport == "other" else "lower_impact",
-            "planned_au": EASY_AU, "planned_rpe": 3, "planned_min": 60,
-            "structure": None, "notes": note}
+    # 负荷由 sRPE 决定（AU = RPE × 分钟），不在这里单独给 AU
+    return resync_from_minutes({"slot": "primary_easy", "sport_id": sport,
+                                "pattern": "lower_cardio" if sport == "other" else "lower_impact",
+                                "planned_rpe": 3, "planned_min": 60,
+                                "structure": None, "notes": note})
 
 def adapt_week(week: dict, hist: dict, focus: str | None = None,
                week_index: int = 0) -> dict:
@@ -44,6 +46,7 @@ def adapt_week(week: dict, hist: dict, focus: str | None = None,
                     continue
                 if (s.get("planned_rpe") or 0) >= 7:
                     s["planned_rpe"] = 5
+                    resync_from_minutes(s)      # RPE 变了，AU 跟着变（时长不动）
                     s["notes"] = (s.get("notes") or "") + \
                         " 轮换周：强度 7→5，避免与质量课冲突"
                     notes.append(f"{day}: {sport} 轮换周强度 7→5")
@@ -77,7 +80,11 @@ def adapt_week(week: dict, hist: dict, focus: str | None = None,
                     s["structure"] = "threshold"
                     s["planned_rpe"] = 7
                     if budget:
+                        # 诊断要求把质量课压到周预算的 15%：给的是负荷，时长由 AU/RPE 反解
                         s["planned_au"] = int(round(budget * QUALITY_PCT / 5.0) * 5)
+                        resync_from_au(s)
+                    else:
+                        resync_from_minutes(s)
                     s["notes"] = (s.get("notes") or "") + \
                         " 诊断=耐力短板：intervals→threshold，AU 降至 15%"
                     notes.append("质量课 intervals→threshold")

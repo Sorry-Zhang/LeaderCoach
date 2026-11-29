@@ -64,7 +64,10 @@ DEFAULTS: dict = {
         "tsb_soft_gate": -100,
         "tsb_hard_gate": -170,
         "chronic_floor_acwr": 200,
-        "r1_daily_cap_ratio": 1.3,
+        # 单日负荷上限 = chronic_load × 该比例。模板里单节质量课/长距离占周量的
+        # 21.3%/18.7%，双课日可达 25%，即「周量/7 的 1.5–1.8 倍」。原来取 1.3，
+        # 等于把模板自己的设计判成超限（save_week_plan 必被 R1 REJECT）。
+        "r1_daily_cap_ratio": 2.0,
     },
     "acwr": {"green": [0.8, 1.3], "freeze_threshold": 1.5},
     # 心率五区口径。lthr（乳酸阈心率）= Friel 跑步五区，是默认；
@@ -78,7 +81,15 @@ DEFAULTS: dict = {
         "estimate_top_n": 3,       # 估计 LTHR 时取最高的 N 个 20 min 窗口
     },
     "readiness": {
-        "weights": {"hrv": 0.25, "tsb": 0.25, "sleep": 0.20, "rhr": 0.15, "subjective": 0.15}
+        "weights": {"hrv": 0.25, "tsb": 0.25, "sleep": 0.20, "rhr": 0.15, "subjective": 0.15},
+        # 支柱数少于这个值就不给准备度分数。单支柱（典型是 CTL/ATL=0 时的 TSB=0）
+        # 会被插值成 75 分，看起来像「状态不错」，其实是凭空值。
+        "min_pillars": 2,
+    },
+    # 冷启动门控（core/onboarding.py）：档案/基线不足时拒绝排课
+    "onboarding": {
+        # 至少要几个「有负荷的训练日」才允许排课（CTL 才有意义）
+        "min_baseline_days": 7,
     },
     "sleep": {
         # 个人每晚睡眠需要量（h）。运动员在初始化档案时按自身情况设定；
@@ -99,6 +110,18 @@ DEFAULTS: dict = {
         "g8_use_personal_p10": True,
         "g8_p10_window_days": 28,
         "g8_p10_min_days": 7,
+    },
+    # 校验器阈值（可调，不写死在引擎里）
+    "validation": {
+        # 低强度时间占比目标，按周预算分档（极化模型：量越大，低强度占比要求越高）。
+        # 只统计耐力项目（run_family）——攀岩/力量不在极化分布的讨论范围内。
+        # [[周预算上限, 目标占比], ...]
+        "low_intensity_time_targets": [[600, 0.65], [1200, 0.70],
+                                       [2000, 0.75], [100000, 0.80]],
+        # 单日负荷不得超过周预算的这个比例（R1 的预算口径）。
+        # 低量周里「一次长距离占掉半周」是正常的，45% 是能容纳长距离、
+        # 又能拦住「一天把整周量跑完」的上限。
+        "max_day_share_of_week": 0.45,
     },
     "training_forecast": {
         "hrv_dev_threshold": -15,
@@ -148,6 +171,9 @@ DEFAULTS: dict = {
         "completion_t1_threshold": 0.75,
         # 每周质量课次数下限：T1_base 只给 1 次，而「抬速度上限」需要 ≥2（见 H-011）
         "quality_per_week": 2,
+        # warmup（数据不足 28 天）期间的周预算基准：用近 N 天的观测周量
+        # 代替 7×CTL——CTL 从 0 爬升期间会严重低估用户已经在做的量
+        "warmup_budget_window_days": 28,
         "slot_au_band_pct": 15,
         "slot_rpe_band": 1,
         "t4_soft_budget": [0.70, 0.80],
