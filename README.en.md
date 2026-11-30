@@ -8,11 +8,8 @@ database; deterministic code computes load, recovery and today's training foreca
 the engine returns today's session. The LLM only performs adjustment and explanation —
 it does not take part in runtime computation.
 
-**Positioning: built for professional athletes and their coaching staff.** It does not answer
-"should I run today"; it answers three auditable questions — what is today's load (AU,
-recomputable), which metabolic threshold does this intensity correspond to (LTHR/LT2 anchor),
-and under what conditions does this prescription fail (evidence tier and interval).
-Consumer-grade usability is explicitly out of scope.
+**Positioning: built for professional athletes and their coaching staff.**
+Inspired by the Chinese male track and field athlete Wu Xiangdong.
 
 > Terminology: **training forecast** (`training_forecast`, items G1-G10) is the set of
 > situations that may call for a change today, not a safety review; **logging** covers daily
@@ -57,8 +54,8 @@ VDOT **55.0 (51.0–58.6)**, not a single point.
 
 Auditability table: [`assets/vs_sigma/05_auditability.png`](assets/vs_sigma/05_auditability.png).
 
-Honest limits: LTHR 181 is still a T1 historical estimate (no 30-min TT), our VDOT has an
-explicit evidence conflict, our ML forecast has R²<0, and consumer usability is Sigma's win.
+Honest limits: LTHR 181 is still a T1 historical estimate (no 30-min TT), and our VDOT has an
+explicit evidence conflict; consumer usability is Sigma's win.
 
 Reproduce: `python -m scripts.make_sigma_comparison --split` (requires a local database).
 
@@ -166,7 +163,7 @@ Wiring:
 
 - The sleep pillar uses `sleep_state_score` instead of the old absolute-hours interpolation
   (falls back automatically when the score is unavailable).
-- Observation result (149 days, June-October): **11 days** met the `min(p10, 60)` condition,
+- Observation result (153 days, June-October): **11 days** met the `min(p10, 60)` condition,
   0 days were enforced (`sleep_g8_enforced` stayed 0). Those days become the candidate sample for
   later validation.
 - Training forecast item G8 defaults to **observation mode** (`sleep.g8_mode = "observe"`):
@@ -181,7 +178,7 @@ Wiring:
 
 ### Current validation (descriptive, not causal)
 
-149 days between June and October have a sleep score (mean 79.1, SD 10.7):
+153 days between June and October have a sleep score (mean 79.3, SD 10.7):
 
 | Comparison | r | n |
 | --- | --- | --- |
@@ -192,7 +189,7 @@ Wiring:
 
 **In this dataset the sleep score has essentially no linear predictive power for same-day
 perceived exertion or performance.** This matches the project's earlier negative results (training
-load adds ~0 incremental R^2 for sleep) and the literature showing weak sleep-HRV coupling. The
+load adds ~0 incremental R^2 for the sleep state score) and the literature showing weak sleep-HRV coupling. The
 score is therefore used only as a conservative exclusion rule (no quality work after a very poor
 night), never as a positive reason to add load. Validating it properly needs performance anchors
 such as heart-rate drift at fixed pace or time trials.
@@ -208,18 +205,95 @@ This repository contains **framework code only**, with no personal data:
 
 ## Results
 
-Data through **2026-10-20**, **n=175**.  
-If numbers differ later, the latest `python -m ml.transition` output prevails.
+### 1. Transition model (next-day HRV): the baseline ladder
 
-| Model | MAE | R² |
-|---|---|---|
-| Ridge | 13.711 | −0.248 |
-| GBM | 15.316 | −0.454 |
+**2026-11-30, n=215 transitions, expanding walk-forward, 4 folds, 14-day embargo, 7-day block paired bootstrap.**
 
-- Classification baseline: macro-F1 ≈ 0.29–0.31 (chance level);
-- Incremental R² of long-window exposure for subsequent sleep ≈ 0;
-- Conclusion: the current models **must not be used for decisions**. The
-  bottleneck is causal identification, not model capacity.
+| Model | Features | R² | MAE | ΔR² vs AR(1) |
+|---|---:|---:|---:|---|
+| B0 fold-train mean | 0 | −0.013 | 13.26 | — |
+| **B1 AR(1)** (yesterday only) | 1 | **+0.137** | 11.90 | reference |
+| Ridge (4 theory-driven cols) | 4 | +0.126 | **11.61** | −0.010 [−0.092, +0.089] |
+| Ridge (18 cols, old spec) | 18 | −0.571 | 16.28 | −0.253 [−0.479, −0.093] |
+
+1. **The R² pass mark is not 0, it is 0.137.** Overnight HRV is strongly autocorrelated;
+   yesterday's value is already a strong predictor. "R² < 0" means "worse than a one-line
+   straight line", not "worse than guessing the mean".
+2. **R² falls monotonically with feature count**: 18 → 4 columns cuts MAE by **29%**
+   and lifts R² from −0.571 to +0.126. This is not a capacity problem; it is what
+   215 samples / 18 features must do (first fold has 51 training rows, R²=−3.55).
+3. **No feature beats AR(1)**: every ΔR² 95% CI crosses zero, ≤1/4 folds improve.
+   The load coefficient is t=1.32 (p=0.19) after controlling for AR(1) —
+   **neither causal nor evidence of reverse causation**.
+
+### 2. Ceiling: R² for this task maxes out at 0.34, not 1
+
+Decompose overnight HRV into latent state + measurement noise; the autocorrelation
+sequence yields:
+
+| Quantity | Estimate | Meaning |
+|---|---:|---|
+| φ | ≈0.80 | natural decay of the state |
+| **γ** | **≈0.51** | **only ~half of overnight HRV variance is reliable signal** |
+
+So the absolute ceiling at horizon h is `γ·φ^(2h)`:
+
+| Horizon | Ceiling | This implementation |
+|---|---:|---:|
+| h=1 | **0.30 – 0.34** | 0.138 |
+| h=3 | 0.14 – 0.15 | −0.027 |
+| h=7 | 0.03 | −0.066 |
+
+Even with a perfect measurement of tonight's latent state, next-day R² cannot reach 0.34.
+The goal is therefore not to maximise R², but to **take all of what is reachable
+and say clearly what is not**.
+
+### 3. R² can be manufactured up to 0.625 — and it buys nothing
+
+| Manipulation | R² | Information |
+|---|---:|---|
+| Target → 3-day rolling mean | **+0.625** | none |
+| Target → 7-day rolling mean | +0.328 | none |
+| Mask hard samples in train *and* test | +0.198 | none |
+| **True next-day HRV (the only honest spec)** | **+0.138** | — |
+
+None of the three changes a single line of the model. This is why the project writes
+criteria first, reports **ΔR²**, and ships the baseline ladder as code:
+**the first question about any R² is not "how high", but "what are the numerator and denominator".**
+
+### 4. Decision framing: first genuine win over the existing engine
+
+Point forecasts do not buy decisions. Ranking "will tomorrow be a red day (`hrv_dev < −15`)":
+
+| Score | Red-day AUROC | AP |
+|---|---:|---:|
+| Existing pillar readiness | 0.662 | 0.349 |
+| Ridge (4 cols) | 0.677 | 0.465 |
+| **AR(1) + right-tail winsorising (this implementation)** | **0.741** | **0.466** |
+
+Choosing the threshold by cost ratio k (missing one red day = k wasted easy days):
+
+| Policy | k=3 | k=5 | k=10 |
+|---|---:|---:|---:|
+| Do not downgrade | 81 | 135 | 270 |
+| **Downgrade when prediction < −6** | **59** | **93** | 178 |
+
+**−31% at k=5, −34% at k=10. Same data, zero new samples.**
+
+One necessary clarification: **a shrunk point prediction must not be compared against
+the observed threshold ±15.** Shrinkage caps the prediction at −12.9%, so applying ±15
+recovers **0 of 27** red days. Convert to `P(red) = Φ((−15 − pred)/residual SD)`
+and set the threshold by cost ratio instead.
+
+### 5. Other findings
+
+- Multi-step roll-out of the world model dies at h=3 (R² from +0.126 to −0.027), and this is
+  an autocorrelation property: changing the target, the state space, the parameters, or the
+  metric all fail to recover it;
+- Conclusion: **the bottleneck is causal identification and data structure, not model capacity.**
+
+Historical spec (2026-10-20, n=175): Ridge MAE 13.711 / R² −0.248;
+GBM 15.316 / −0.454. **Superseded by the numbers above**; cite with the version.
 
 ## Quick start
 
