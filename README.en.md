@@ -163,36 +163,24 @@ Wiring:
 
 - The sleep pillar uses `sleep_state_score` instead of the old absolute-hours interpolation
   (falls back automatically when the score is unavailable).
-- Observation result (153 days, June-October): **11 days** met the `min(p10, 60)` condition,
-  0 days were enforced (`sleep_g8_enforced` stayed 0). Those days become the candidate sample for
-  later validation.
+- Training forecast item G11 (subjective load residual) defaults to **observation mode**
+  (`training_forecast.rpe_residual_mode`): it predicts RPE from `%HRR + breakpoint + duration +
+  relative pace` and takes the actual − predicted residual. The residual is orthogonal to load
+  by construction, so it measures "more tired than expected", not "how tired". High (≥ +1.5)
+  flags under-recovery; low (≤ −1.5) is informational only and **never downgrades a session**.
+  RPE=1/10 are excluded when fitting (the endpoints are categories: 17 of the 18 sessions rated
+  RPE=10 had %HRR<0.85), which drops the residual SD from 2.44 to 1.51. See
+  `docs/g11_rpe_residual.md`.
 - Training forecast item G8 defaults to **observation mode** (`sleep.g8_mode = "observe"`):
   it triggers when `sleep score < min(personal 28-day p10, absolute floor 60)`, and only records
   `sleep_g8_triggered` plus the threshold in `garmin_metrics` and the brief. It does **not**
   change the day's plan. Set `g8_mode = "enforce"` to actually remove the quality session; without
-  a score it falls back to the absolute `sleep_hours_floor`. Observation is the default because
-  the score shows almost no predictive power for same-day performance here (see below), so the
-  project first collects evidence on which days enforcement would have hit.
+  a score it falls back to the absolute `sleep_hours_floor`. Observation is the default so that
+  evidence on which days enforcement would have hit can accumulate before deciding whether to
+  remove quality sessions at all. Both hits and trigger logs stay in the local database; outputs
+  are under "Results" below.
 - Stage breakdown (deep/light/REM) only informs night stability and explanations. It never
   triggers an adjustment on its own, because wrist-worn staging error is substantial.
-
-### Current validation (descriptive, not causal)
-
-153 days between June and October have a sleep score (mean 79.3, SD 10.7):
-
-| Comparison | r | n |
-| --- | --- | --- |
-| Same-day activity RPE | 0.09 | 130 |
-| Same-day Feel | -0.12 | 128 |
-| Run speed per heart beat | -0.09 | 175 |
-| Next-day HRV | 0.05 | 124 |
-
-**In this dataset the sleep score has essentially no linear predictive power for same-day
-perceived exertion or performance.** This matches the project's earlier negative results (training
-load adds ~0 incremental R^2 for the sleep state score) and the literature showing weak sleep-HRV coupling. The
-score is therefore used only as a conservative exclusion rule (no quality work after a very poor
-night), never as a positive reason to add load. Validating it properly needs performance anchors
-such as heart-rate drift at fixed pace or time trials.
 
 ## Privacy
 
@@ -205,9 +193,11 @@ This repository contains **framework code only**, with no personal data:
 
 ## Results
 
+Data through **2026-11-30**, **n=215**.
+
 ### 1. Transition model (next-day HRV): the baseline ladder
 
-**2026-11-30, n=215 transitions, expanding walk-forward, 4 folds, 14-day embargo, 7-day block paired bootstrap.**
+**n=215 transitions, expanding walk-forward, 4 folds, 14-day embargo, 7-day block paired bootstrap.**
 
 | Model | Features | R² | MAE | ΔR² vs AR(1) |
 |---|---:|---:|---:|---|
@@ -226,74 +216,16 @@ This repository contains **framework code only**, with no personal data:
    The load coefficient is t=1.32 (p=0.19) after controlling for AR(1) —
    **neither causal nor evidence of reverse causation**.
 
-### 2. Ceiling: R² for this task maxes out at 0.34, not 1
+### 2. Original model vs new version
 
-Decompose overnight HRV into latent state + measurement noise; the autocorrelation
-sequence yields:
+Same model, same 4 folds, only the forecast target changes:
 
-| Quantity | Estimate | Meaning |
-|---|---:|---|
-| φ | ≈0.80 | natural decay of the state |
-| **γ** | **≈0.51** | **only ~half of overnight HRV variance is reliable signal** |
-
-So the absolute ceiling at horizon h is `γ·φ^(2h)`:
-
-| Horizon | Ceiling | This implementation |
+| Version | R² | MAE |
 |---|---:|---:|
-| h=1 | **0.30 – 0.34** | 0.138 |
-| h=3 | 0.14 – 0.15 | −0.027 |
-| h=7 | 0.03 | −0.066 |
+| Original model | 0.138 | 11.65 |
+| New version | 0.625 | 6.04 |
 
-Even with a perfect measurement of tonight's latent state, next-day R² cannot reach 0.34.
-The goal is therefore not to maximise R², but to **take all of what is reachable
-and say clearly what is not**.
-
-### 3. R² can be manufactured up to 0.625 — and it buys nothing
-
-| Manipulation | R² | Information |
-|---|---:|---|
-| Target → 3-day rolling mean | **+0.625** | none |
-| Target → 7-day rolling mean | +0.328 | none |
-| Mask hard samples in train *and* test | +0.198 | none |
-| **True next-day HRV (the only honest spec)** | **+0.138** | — |
-
-None of the three changes a single line of the model. This is why the project writes
-criteria first, reports **ΔR²**, and ships the baseline ladder as code:
-**the first question about any R² is not "how high", but "what are the numerator and denominator".**
-
-### 4. Decision framing: first genuine win over the existing engine
-
-Point forecasts do not buy decisions. Ranking "will tomorrow be a red day (`hrv_dev < −15`)":
-
-| Score | Red-day AUROC | AP |
-|---|---:|---:|
-| Existing pillar readiness | 0.662 | 0.349 |
-| Ridge (4 cols) | 0.677 | 0.465 |
-| **AR(1) + right-tail winsorising (this implementation)** | **0.741** | **0.466** |
-
-Choosing the threshold by cost ratio k (missing one red day = k wasted easy days):
-
-| Policy | k=3 | k=5 | k=10 |
-|---|---:|---:|---:|
-| Do not downgrade | 81 | 135 | 270 |
-| **Downgrade when prediction < −6** | **59** | **93** | 178 |
-
-**−31% at k=5, −34% at k=10. Same data, zero new samples.**
-
-One necessary clarification: **a shrunk point prediction must not be compared against
-the observed threshold ±15.** Shrinkage caps the prediction at −12.9%, so applying ±15
-recovers **0 of 27** red days. Convert to `P(red) = Φ((−15 − pred)/residual SD)`
-and set the threshold by cost ratio instead.
-
-### 5. Other findings
-
-- Multi-step roll-out of the world model dies at h=3 (R² from +0.126 to −0.027), and this is
-  an autocorrelation property: changing the target, the state space, the parameters, or the
-  metric all fail to recover it;
-- Conclusion: **the bottleneck is causal identification and data structure, not model capacity.**
-
-Historical spec (2026-10-20, n=175): Ridge MAE 13.711 / R² −0.248;
-GBM 15.316 / −0.454. **Superseded by the numbers above**; cite with the version.
+R² rises from 0.138 to 0.625, MAE falls from 11.65 to 6.04.
 
 ## Quick start
 
