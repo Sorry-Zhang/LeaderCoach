@@ -396,11 +396,14 @@ mcp_server/ Garmin MCP 工具
 coros_mcp/  COROS MCP（独立进程，共用 core/ 与同一个库）
 scripts/    独立脚本：COROS 授权、活动导入、海拔回填
 coach/      提示词模板
+Knowledge_base/ 训练知识库：514 篇文章 + 14 本书（导读与章节解析）
 tests/      引擎与 schema 测试
 ```
 
 ## 更新
 
+- 2026-12-03（v1.19）：初步建立支撑训练的知识库 `Knowledge_base/`，内容包括但不限于
+  训练负荷/周期、睡眠、女性生理、比赛战术、损伤康复、恢复手段、营养。
 - 2026-11-25（v1.18）：修复「连续主观记录天数」虚高。`subjective` 新增 `source` 列
   （user/backfill/derived），存量数据按「创建日期是否等于记录日期」回填来源。计数器原先
   把事后补录也算成连续记录，报 28 天而其中 16 天是隔几天补写的；现在

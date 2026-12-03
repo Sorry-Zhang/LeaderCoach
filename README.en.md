@@ -257,12 +257,70 @@ ml/         Models: features, baselines, transition, exposure, anchors
 templates/  T1–T6 templates
 db/         schema.sql / seed.sql
 mcp_server/ MCP tools
+coros_mcp/  COROS MCP (separate process, shares core/ and the same database)
+scripts/    Standalone scripts: COROS auth, activity import, elevation backfill
 coach/      Prompt templates
+Knowledge_base/ Training knowledge base: 514 articles + 14 books (digests and chapter analyses)
 tests/      Engine and schema tests
 ```
 
 ## Changelog
 
+- 2026-12-03 (v1.19): first cut of a training knowledge base under `Knowledge_base/`, covering
+  (but not limited to) training load/periodization, sleep, female physiology, race tactics,
+  injury rehabilitation, recovery modalities, and nutrition.
+- 2026-11-25 (v1.18): fixed inflated "consecutive logging streak". `subjective` gains a `source`
+  column (user/backfill/derived) with existing rows backfilled by whether the creation date equals
+  the record date. The counter used to treat after-the-fact backfilling as consecutive logging and
+  reported 28 days when 16 of them were written days later; `subjective_streak_days` now counts only
+  same-day real entries, `subjective_streak_days_any` reports data coverage (backfills included),
+  with `subjective_days_recorded / _backfilled` breakdown, and `escalation_level` uses the strict
+  count. Also fixed a latent bug where a freshly created database permanently lacked columns:
+  `store_ext.ensure` cached "already done" before creating tables, so post-init_db migrations were
+  skipped.
+- 2026-11-21 (v1.17): fixed misleading sync status. `get_sync_status` now returns live `elapsed_s`
+  and `progress.stage` (connect/collect/parse/split) for running jobs, plus `sync_verdict` and a
+  historical duration baseline; jobs with identical parameters are reused and concurrent ones are
+  marked `queued`. Also fixed `database is locked` during sync: the status endpoint no longer calls
+  the write-heavy `build_daily_brief`, table migrations run once per process and tolerate lock
+  contention, split backfills commit in batches, and audit write failures no longer break the main
+  flow. Previously both "check status" and "fetch brief" errored during sync, which looked like a
+  hang.
+- 2026-11-12 (v1.16): `SCHEMA_VERSION` bumped to **1.8**. The previous version changed the DDL
+  (primary keys of four tables gained `source`) without bumping the number, so `verify` /
+  `check_version` reported a stale value and misled debugging; migrations now stamp the version on
+  completion, and only copy columns present in both tables so upgrades from older versions no
+  longer crash on missing columns. Removed the early probe script `scripts/coros_import.py`
+  (superseded by `coros_mcp/`).
+- 2026-11-12 (v1.15): added `coros-coach`, an independent COROS MCP alongside `garmin-coach`.
+  Data goes into the same database and analysis uses the same `core/`, isolated by a new `source`
+  dimension: `activities` gains `source`/`external_id` with `(source, external_id)` as the unique
+  key, and `daily_metrics`/`engine_daily`/`sleep_stages`/`garmin_metrics` gain `source` in their
+  primary keys. Old databases are rebuilt in a single transaction after a read-only probe in
+  `get_conn` (idempotent). All baseline windows, load series, sleep scoring, grade pooling, and RPE
+  targeting filter by source; `[source] active` selects the current source explicitly rather than
+  inferring it (wearing both devices would flip the basis daily). `sleep_series` does not gain
+  `source`: it is a minute-level series read straight from the SDK and COROS only provides stage
+  percentages, so there is a single producer. Same version also fixed concurrent
+  `database is locked` caused by `get_conn` grabbing the write lock on every connection.
+- 2026-11-11 (v1.14): fixed zombie sync jobs. When a process exits mid-sync, `running` rows in
+  `sync_jobs` never finished and the status panel showed a stuck sync. Jobs are now reclaimed on
+  startup and before `get_sync_status` reads: a `running` job absent from memory and started more
+  than 30 minutes ago is marked `interrupted`. Sync runs serially.
+- 2026-11-05 (v1.13): `log_activity_rpe` gains `activity_id` (target a specific session when there
+  are several in a day; ambiguity returns `E_AMBIGUOUS` with candidates, and an existing RPE returns
+  `E_ALREADY_SET` requiring `overwrite=true`), and the response carries the matched activity;
+  `log_subjective.sleep_feel` accepts 1–10 and converts to 1–5; fixed `get_sync_status`
+  `obs_state` serialization (previously a `sqlite3.Row`) and `logging` basis (pins the day and
+  echoes `as_of`); sync job history is persisted to `sync_jobs` and survives restarts.
+- 2026-11-05 (v1.12): added `core/grade.py` grade-pace analysis (Minetti GAP, segment terrain
+  classification, pooled uphill penalty / downhill benefit across activities); new MCP tool
+  `get_grade_analysis`; split coverage filled to 568/569 activities; merged 39 duplicate
+  CSV/plugin activity pairs (records deleted after migrating load fields).
+- 2026-11-05 (v1.11): fixed long-missing activity splits - `start_time` was truncated to a date so
+  FIT could not align with activities; added the `activity_split_detail` table (per-km and device
+  laps side by side) and `get_activity_detail`; `sync_garmin` became an async job so long syncs no
+  longer block the conversation.
 - 2026-10-27 (v1.10): G8 moved to observation mode - triggers when
   `sleep score < min(personal 28-day p10, 60)`, records only, never changes the plan;
   `sleep.g8_mode="enforce"` enables the actual block.

@@ -1,0 +1,6 @@
+taosport knowledge base
+input files: 1
+items: 528 (books 14, articles 514), duplicates skipped 1
+books written: 14
+articles written: 514
+failed items: 0
